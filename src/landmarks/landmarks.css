@@ -49,3 +49,15 @@ input.narrow { width: 4em; }
 .stepbar .step.current { background: var(--accent); color: #fff; border-color: var(--accent); }
 .stepbar .spacer { flex: 1; }
 #annotate-start h2 { margin-bottom: 4px; }
+
+/* protocol editor */
+.lm-edit { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; padding: 8px; border: 1px dashed rgba(127, 127, 127, 0.5); border-radius: 6px; }
+.lm-edit input.wide { width: 22em; }
+.lm-edit input.narrow { width: 7em; }
+.lm-edit textarea { flex-basis: 100%; }
+.lm-edit-actions { display: flex; gap: 6px; flex-basis: 100%; }
+.editing .place-only { display: none !important; }
+#edit-side { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+#edit-side[hidden] { display: none; }
+#ed-changes { white-space: pre-line; max-height: 14em; overflow: auto; }
+.lm-list li.edited .gid::after { content: " *"; color: #f0ad4e; }

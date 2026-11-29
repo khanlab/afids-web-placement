@@ -15,11 +15,16 @@ import {
   pixelToPhys, rasAxis, sampleInto, scale, sub, tiles, voxel0, windowOf,
   type Block, type Plane, type Roi, type Sampling, type V3,
 } from "./geometry";
-import { apply } from "../registration/affine";
+import { apply, inv, type M4 } from "../registration/affine";
+import { gunzip } from "../registration/nifti";
+import { parseHeader } from "../readers/nifti";
 import { idx0ToWorld, tplVecToPhys, type Alignment } from "./frames";
+import { describeView, finalize, makeDraft, physVecToTpl, protocolFileName, roundMm, sha256Hex, type Draft, type DraftLandmark } from "./edit";
+import { isMarkupsName, looksLikeMarkups, markupsToPlacements, markupsToProtocol, parseMarkups, refFactor, refWorldToIdx0 } from "./slicer";
+import { DEFAULT_TEMPLATE } from "./alignment";
 import {
   derivativePrefix, emptyPlacement, fcsvText, instantiate, isDone, markupsJson, parseProtocol, sessionTsv, sidecar, storageKey, worldPoints,
-  type Placement, type Protocol, type Session, type Status,
+  type Landmark, type Placement, type Protocol, type Session, type Status, type ViewDef,
 } from "./protocol";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -34,6 +39,14 @@ const DEFAULT_FOV: Record<string, number> = { point3d: 1600, barrel: 1200, hippo
 /** the protocol as loaded */
 let loaded: Protocol | null = null;
 let loadedName = "";
+/** its text and checksum (the parent of a revision made by editing) */
+let loadedText = "";
+let loadedSha = "";
+/** editing the protocol (on the template image) rather than placing landmarks */
+let editing = false;
+let draft: Draft | null = null;
+let templateSha: string | undefined;
+let tplWindow: [number, number] | null = null;
 /** the protocol in use, with positions in this image */
 let proto: Protocol | null = null;
 let alignment: Alignment | null = null;
@@ -78,22 +91,43 @@ function status(text: string, error = false) {
 // ---- protocol and start panel ---------------------------------------------------------
 
 $("protocol-input").addEventListener("change", (e) => {
-  const f = (e.target as HTMLInputElement).files?.[0];
+  const fs = [...((e.target as HTMLInputElement).files ?? [])];
   (e.target as HTMLInputElement).value = "";
-  if (f) void loadProtocolFile(f);
+  if (fs.length) void loadProtocolFiles(fs);
 });
 
-/** Loads a landmark protocol: unlocks step 3 and goes there. */
-export async function loadProtocolFile(f: File) {
+export const loadProtocolFile = (f: File) => loadProtocolFiles([f]);
+
+/**
+ * Loads a landmark protocol, or makes one from 3D Slicer markups placed on the
+ * template (one or many .mrk.json / .fcsv files): unlocks step 3 and goes there.
+ */
+export async function loadProtocolFiles(fs: File[]) {
+  let extra = "";
   try {
-    loaded = parseProtocol(await f.text());
-    loadedName = f.name;
+    const texts = await Promise.all(fs.map((f) => f.text()));
+    if (fs.length > 1 || isMarkupsName(fs[0].name) || looksLikeMarkups(texts[0])) {
+      const pts = fs.flatMap((f, i) => parseMarkups(texts[i], f.name));
+      const id = fs.length === 1 ? fs[0].name.replace(/\.(mrk\.json|json|fcsv)$/i, "").replace(/[^A-Za-z0-9-]/g, "") || "slicer" : "slicer";
+      const { protocol, skipped, renamed } = markupsToProtocol(pts, { id, template: DEFAULT_TEMPLATE });
+      if (!protocol.landmarks.length) throw new Error("no defined points in the markups");
+      loadedText = JSON.stringify(protocol);
+      loaded = parseProtocol(loadedText);
+      loadedName = fs.length === 1 ? fs[0].name : `${fs.length} Slicer files`;
+      extra = ", from Slicer: no thumbnails yet" + (skipped.length ? `; skipped ${skipped.join(", ")}` : "") +
+        (renamed.length ? `; names normalised: ${renamed.slice(0, 6).join(", ")}${renamed.length > 6 ? ", …" : ""}` : "");
+    } else {
+      loaded = parseProtocol(texts[0]);
+      loadedText = texts[0];
+      loadedName = fs[0].name;
+    }
+    loadedSha = await sha256Hex(loadedText);
   } catch (err) {
     alert(`Not a landmark protocol: ${(err as Error).message}`);
     return;
   }
   if (running) stopAnnotation();
-  $("protocol-label").textContent = `${loadedName} (${loaded.landmarks.length} landmarks)`;
+  $("protocol-label").textContent = `${loadedName} (${loaded.landmarks.length} landmarks${loaded.revision ? `, revision ${loaded.revision}` : ""}${extra})`;
   (document.querySelector('#stepbar [data-step="annotate"]') as HTMLElement).hidden = false;
   if (app.info) setStep("annotate");
 }
@@ -117,6 +151,13 @@ function showStart() {
   const problems: string[] = [];
   if (!app.info) problems.push("open an image first");
   if (tplSpace && !al) problems.push("align the template in step 2");
+  const editable = canEdit(al);
+  $("edit-mode-label").hidden = !tplSpace;
+  $<HTMLInputElement>("edit-mode").disabled = !editable;
+  if (!editable) $<HTMLInputElement>("edit-mode").checked = false;
+  $("edit-mode-hint").textContent = !tplSpace ? "" : editable
+    ? "This image is the template (alignment from its header): positions and thumbnails come from it exactly. Your initials are recorded as the author."
+    : `To edit, open the template itself (e.g. tpl-${loaded.template ?? "ABAv3"}_anat.nii.gz from a SPIMquant run) and choose "Image is the template" in step 2.`;
   if (!tplSpace && loaded.image.name && app.name !== loaded.image.name) problems.push(`note: the protocol was made for ${loaded.image.name}`);
   status(problems.join("; "), problems.some((p) => !p.startsWith("note")));
   updateStart();
@@ -127,7 +168,12 @@ function updateStart() {
   const ok = !!loaded && !!app.info && $<HTMLInputElement>("rater").value.trim().length > 0 &&
     (!tplSpace || !!app.alignments[loaded.template ?? "ABAv3"]);
   $<HTMLButtonElement>("start").disabled = !ok;
+  $("start").textContent = $<HTMLInputElement>("edit-mode").checked ? "Start editing" : "Start";
 }
+$("edit-mode").addEventListener("change", updateStart);
+
+/** Editing needs positions exactly in the template: the image is the template, aligned by its header. */
+const canEdit = (al: Alignment | null | undefined) => !!al && al.method === "header" && !al.nudges.length;
 $("rater").addEventListener("input", updateStart);
 $("start").addEventListener("click", start);
 
@@ -157,6 +203,9 @@ on("alignment", () => {
 function stopAnnotation() {
   if (session) save();
   running = false;
+  editing = false;
+  draft = null;
+  setEditing();
   proto = null;
   session = null;
   vs = null;
@@ -189,32 +238,58 @@ function start() {
   const pv = proto.image.voxel_size0_um_xyz;
   if (pv && pv.some((v, i) => Math.abs(v - v0[i]) > 0.01 * v))
     warnings.push(`voxel size ${v0.map((v) => v.toFixed(3)).join("×")} µm differs from the protocol's ${pv.join("×")} µm`);
-  const key = storageKey(proto, rater, ses);
-  const saved = localStorage.getItem(key);
-  session = saved
-    ? (JSON.parse(saved) as Session)
-    : { protocol: proto.protocol, image: sourceName, rater, session: ses, started: new Date().toISOString(), placements: {} };
+  editing = loaded.space === "template" && $<HTMLInputElement>("edit-mode").checked && canEdit(alignment);
+  let saved: string | null = null;
+  if (editing) {
+    const kept = localStorage.getItem(draftKey());
+    draft = kept && confirm("Resume the unsaved edits of this protocol kept in this browser? (Cancel starts from the loaded file.)")
+      ? (JSON.parse(kept) as Draft)
+      : makeDraft(loaded);
+    proto = placeTemplate(draft!, alignment!, proto.image.channel);
+    session = { protocol: proto.protocol, image: sourceName, rater, session: "edit", started: new Date().toISOString(), placements: {} };
+    $<HTMLInputElement>("ed-id").value = loaded.protocol;
+    $<HTMLTextAreaElement>("ed-note").value = "";
+    templateSha = undefined;
+    tplWindow = null;
+  } else {
+    const key = storageKey(proto, rater, ses);
+    saved = localStorage.getItem(key);
+    session = saved
+      ? (JSON.parse(saved) as Session)
+      : { protocol: proto.protocol, image: sourceName, rater, session: ses, started: new Date().toISOString(), placements: {} };
+  }
   if (alignment) session.alignment = alignment;
   running = true;
   showStart();
   $("realign").hidden = loaded.space !== "template";
   $("lm-file-name").textContent = sourceName;
-  $("session-info").textContent =
+  setEditing();
+  $("session-info").textContent = editing
+    ? `Editing ${loaded.protocol} (revision ${loaded.revision ?? 1}) as ${rater}, on ${sourceName}. Space moves the landmark to the cursor.`
+    : 
     `Rater ${rater}, session ${ses}. Channel ${proto.image.channel}${proto.image.channel_name && !/^Channel \d+$/.test(proto.image.channel_name) ? ` (${proto.image.channel_name})` : ""}, orientation ${proto.image.orientation}.` +
     (warnings.length ? ` Warning: ${warnings.join("; ")}.` : "") +
     (saved ? " Resumed from this browser." : "");
-  const groups = [...new Set(proto.landmarks.map((l) => l.group))];
-  $<HTMLSelectElement>("group-filter").replaceChildren(
-    new Option("all landmarks", ""),
-    ...groups.map((g) => new Option(`${g} (${proto!.landmarks.filter((l) => l.group === g).length})`, g)),
-  );
-  applyFilter();
+  refreshGroups();
   const firstTodo = proto.landmarks.findIndex((l) => !isDone(l, session!.placements[l.id]));
   openLandmark(firstTodo >= 0 ? firstTodo : 0);
   if (!ticking) {
     setInterval(tick, 1000);
     ticking = true;
   }
+}
+
+function refreshGroups() {
+  const sel = $<HTMLSelectElement>("group-filter");
+  const was = sel.value;
+  const groups = [...new Set(proto!.landmarks.map((l) => l.group))];
+  sel.replaceChildren(
+    new Option("all landmarks", ""),
+    ...groups.map((g) => new Option(`${g} (${proto!.landmarks.filter((l) => l.group === g).length})`, g)),
+  );
+  sel.value = groups.includes(was) ? was : "";
+  $("ed-groups").replaceChildren(...groups.map((g) => new Option(g, g)));
+  applyFilter();
 }
 
 function placeTemplate(tp: Protocol, al: Alignment, channel: number): Protocol {
@@ -233,12 +308,24 @@ $("realign").addEventListener("click", () => {
 
 function save() {
   if (!proto || !session) return;
+  if (editing) {
+    try {
+      localStorage.setItem(draftKey(), JSON.stringify(draft));
+    } catch {
+      $("lm-status").textContent = "Edits too large to keep in this browser: save the revision to keep them.";
+    }
+    renderList();
+    updateChanges();
+    return;
+  }
   localStorage.setItem(storageKey(proto, session.rater, session.session), JSON.stringify(session));
   renderList();
 }
 
+const draftKey = () => `protocol-draft:${loaded!.protocol}:${loaded!.revision ?? 1}:${loadedSha.slice(0, 12)}`;
+
 function tick() {
-  if (!session || !running || app.step !== "annotate" || document.visibilityState !== "visible" || !timerStart) return;
+  if (!session || !running || editing || app.step !== "annotate" || document.visibilityState !== "visible" || !timerStart) return;
   const p = placement();
   p.seconds += 1;
   if (p.seconds % 10 === 0) save();
@@ -299,6 +386,7 @@ $("group-filter").addEventListener("change", () => {
 function renderList() {
   if (!proto || !session) return;
   const ol = $("list");
+  const edited = editing ? editedIndices() : new Set<number>();
   ol.replaceChildren(
     ...shown.map((i) => {
       const l = proto!.landmarks[i];
@@ -306,15 +394,17 @@ function renderList() {
       const st: Status = p?.status ?? "todo";
       const partial = st === "placed" && !isDone(l, p);
       const li = document.createElement("li");
-      li.className = `${st}${i === current ? " current" : ""}`;
-      li.innerHTML = `<span class="mark">${partial ? "◐" : MARK[st]}</span><span><span class="gid">${l.id}</span> ${l.name}</span>`;
+      li.className = `${editing ? "todo" : st}${i === current ? " current" : ""}${editing && edited.has(i) ? " edited" : ""}`;
+      li.innerHTML = `<span class="mark">${editing ? "·" : partial ? "◐" : MARK[st]}</span><span><span class="gid"></span> </span>`;
+      (li.querySelector(".gid") as HTMLElement).textContent = l.id;
+      li.lastElementChild!.append(l.name);
       li.addEventListener("click", () => openLandmark(i));
       return li;
     }),
   );
   ol.querySelector(".current")?.scrollIntoView({ block: "nearest" });
   const done = proto.landmarks.filter((l) => isDone(l, session!.placements[l.id])).length;
-  $("progress").textContent = `${done} of ${proto.landmarks.length} done`;
+  $("progress").textContent = editing ? `${proto.landmarks.length} landmarks, ${edited.size} changed` : `${done} of ${proto.landmarks.length} done`;
 }
 
 // ---- landmark ------------------------------------------------------------------------
@@ -365,6 +455,7 @@ function openLandmark(i: number) {
     depth.value = String(vs.depth);
   }
   $<HTMLTextAreaElement>("lm-note").value = p.note;
+  if (editing) fillEditor();
   buildViews();
   renderClicks();
   renderList();
@@ -488,6 +579,10 @@ function suggestL4() {
 }
 
 function setClick(pos0: V3 | null) {
+  if (editing) {
+    if (pos0) void moveLandmark(pos0);
+    return;
+  }
   const l = lm();
   const p = placement();
   const label = l.clicks[vs!.activeClick];
@@ -598,8 +693,8 @@ document.addEventListener("keydown", (e) => {
   if (t.tagName === "TEXTAREA" || (t.tagName === "INPUT" && (t as HTMLInputElement).type !== "checkbox" && (t as HTMLInputElement).type !== "range")) return;
   const k = e.key.toLowerCase();
   if (k === " " || k === "enter") $("place").click();
-  else if (k === "a") $("absent").click();
-  else if (k === "d") $("damaged").click();
+  else if (k === "a" && !editing) $("absent").click();
+  else if (k === "d" && !editing) $("damaged").click();
   else if (k === "c") recenter();
   else if (k === "r") resetView();
   else if (k === "n") step(1);
@@ -948,9 +1043,14 @@ function overlay(ctx: CanvasRenderingContext2D, v: ViewSpec, s: Sampling) {
     ctx.fillText(label, col + r + 3, row - r);
     ctx.globalAlpha = 1;
   };
-  // placed clicks
-  for (const c of p.clicks) if (c.position0) mark(l0ToPhys(info!, c.position0), "#ff5050", c.label === "point" ? "" : c.label);
-  if ($<HTMLInputElement>("show-init").checked) mark(l0ToPhys(info!, l.position0), "#5aa0ff", "start", 9);
+  if (editing) {
+    // the landmark's position in the protocol
+    mark(l0ToPhys(info!, l.position0), "#ff5050", l.id, 7);
+  } else {
+    // placed clicks
+    for (const c of p.clicks) if (c.position0) mark(l0ToPhys(info!, c.position0), "#ff5050", c.label === "point" ? "" : c.label);
+    if ($<HTMLInputElement>("show-init").checked) mark(l0ToPhys(info!, l.position0), "#5aa0ff", "start", 9);
+  }
   // cursor
   const cur = physToPixel(s, vs!.cursor);
   ctx.strokeStyle = "#4cd964";
@@ -1000,5 +1100,369 @@ function overlay(ctx: CanvasRenderingContext2D, v: ViewSpec, s: Sampling) {
   ctx.font = "11px system-ui";
   ctx.fillText(`${bar} µm`, 10, s.px - 18);
 }
+
+
+// ---- editing a template protocol -----------------------------------------------------------
+
+function setEditing() {
+  document.body.classList.toggle("editing", editing);
+  $("edit-side").hidden = !editing;
+  $("lm-edit").hidden = !editing;
+  $("placements-hint").hidden = editing;
+  $("place").textContent = editing ? "Move here" : "Place here";
+  $("place").title = editing ? "Space: move the landmark to the cursor" : "Space";
+  if (editing) updateChanges();
+}
+
+const dl = () => draft!.landmarks[current];
+const parentById = () => new Map(loaded!.landmarks.map((l) => [l.id, l]));
+
+/** Landmarks that differ from the parent (positions, fields or view), or are new. */
+function editedIndices(): Set<number> {
+  const out = new Set<number>();
+  if (!draft || !loaded) return out;
+  const byId = parentById();
+  const key = (l: Landmark) => JSON.stringify({ ...l, reference_png: undefined, position0: undefined, _from: undefined, aliases: undefined });
+  draft.landmarks.forEach((l, i) => {
+    const p = l._from ? byId.get(l._from) : undefined;
+    if (!p || key(p) !== key(l)) out.add(i);
+  });
+  return out;
+}
+
+function updateChanges() {
+  if (!draft || !loaded) return;
+  const { edits } = finalize(loaded, loadedSha, draft, { id: loaded.protocol, author: "" });
+  $("ed-changes").textContent = edits.length
+    ? `Changes from ${loaded.protocol} revision ${loaded.revision ?? 1}:\n` + edits.map((e) => `· ${e}`).join("\n")
+    : `No changes from ${loaded.protocol} revision ${loaded.revision ?? 1} yet.`;
+}
+
+/** Positions and views in this image again, after the draft changed. */
+function rebuild() {
+  proto = placeTemplate(draft!, alignment!, proto!.image.channel);
+  refreshGroups();
+}
+
+const PRESETS: Record<string, { u: V3; v: V3; normal: V3 }> = {
+  // right and up of the page's views, in template RAS; normal u x v
+  coronal: { u: [1, 0, 0], v: [0, 0, 1], normal: [0, -1, 0] },
+  sagittal: { u: [0, 1, 0], v: [0, 0, 1], normal: [1, 0, 0] },
+  axial: { u: [1, 0, 0], v: [0, 1, 0], normal: [0, 0, 1] },
+};
+const close3 = (a?: number[], b?: number[]) => !!a && !!b && a.every((x, i) => Math.abs(x - b[i]) < 1e-3);
+
+function viewValue(v: ViewDef): string {
+  if (v.kind === "ortho") return "ortho";
+  for (const [name, p] of Object.entries(PRESETS)) if (close3(v.u, p.u) && close3(v.v, p.v)) return `${v.kind}:${name}`;
+  return "keep";
+}
+
+function fillEditor() {
+  const l = dl();
+  $<HTMLInputElement>("ed-lm-id").value = l.id;
+  $<HTMLInputElement>("ed-lm-name").value = l.name;
+  $<HTMLInputElement>("ed-lm-group").value = l.group;
+  $<HTMLSelectElement>("ed-lm-hemi").value = l.hemi ?? "";
+  $<HTMLInputElement>("ed-lm-clicks").value = l.clicks.join(", ");
+  $<HTMLTextAreaElement>("ed-lm-def").value = l.definition;
+  const sel = $<HTMLSelectElement>("ed-lm-view");
+  const opts: [string, string][] = [["ortho", "3 views (free 3D)"]];
+  for (const k of ["plane", "oblique"] as const)
+    for (const n of Object.keys(PRESETS)) opts.push([`${k}:${n}`, `${k === "plane" ? "locked plane" : "flat view"}: ${n}`]);
+  const cur = viewValue(l.view);
+  if (cur === "keep") opts.push(["keep", describeView(l.view)]);
+  if (l.view.kind === "oblique") {
+    opts.push(["plane:shown", "locked plane: as shown now (with tilt and depth)"]);
+    opts.push(["oblique:shown", "flat view: as shown now (with tilt)"]);
+  }
+  sel.replaceChildren(...opts.map(([v, t]) => new Option(t, v)));
+  sel.value = cur;
+  $<HTMLButtonElement>("ed-delete").disabled = draft!.landmarks.length < 2;
+}
+
+function edited(reopen = false) {
+  const keepView = vs;
+  rebuild();
+  save();
+  if (reopen) openLandmark(current);
+  else {
+    vs = keepView;
+    $("lm-title").textContent = `${lm().id} · ${lm().name}`;
+    $("lm-group").textContent = lm().group;
+    $("lm-def").textContent = lm().definition;
+    draw();
+  }
+}
+
+const ID_OK = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+$("ed-lm-id").addEventListener("change", () => {
+  const inp = $<HTMLInputElement>("ed-lm-id");
+  const id = inp.value.trim();
+  if (id === dl().id) return;
+  if (!ID_OK.test(id) || draft!.landmarks.some((l) => l.id === id)) {
+    alert(!ID_OK.test(id) ? "Ids are letters, digits, '_', '-' or '.', starting with a letter or digit." : `There is already a landmark ${id}.`);
+    inp.value = dl().id;
+    return;
+  }
+  dl().id = id;
+  edited();
+});
+const field = (id: string, set: (l: DraftLandmark, v: string) => void, ev = "input") =>
+  $(id).addEventListener(ev, () => {
+    if (!editing || !draft) return;
+    set(dl(), ($(id) as HTMLInputElement).value);
+    edited();
+  });
+field("ed-lm-name", (l, v) => (l.name = v));
+field("ed-lm-group", (l, v) => (l.group = v.trim() || "point3d"), "change");
+field("ed-lm-hemi", (l, v) => (v ? (l.hemi = v) : delete l.hemi), "change");
+field("ed-lm-def", (l, v) => (l.definition = v));
+$("ed-lm-clicks").addEventListener("change", () => {
+  const c = $<HTMLInputElement>("ed-lm-clicks").value.split(",").map((s) => s.trim()).filter(Boolean);
+  dl().clicks = c.length ? [...new Set(c)] : ["point"];
+  edited(true);
+});
+$("ed-lm-view").addEventListener("change", () => {
+  const val = $<HTMLSelectElement>("ed-lm-view").value;
+  const l = dl();
+  const old = l.view;
+  if (val === "keep") return;
+  if (val === "ortho") l.view = { kind: "ortho" };
+  else {
+    const [kind, name] = val.split(":") as ["plane" | "oblique", string];
+    let vec: { u: V3; v: V3; normal: V3 };
+    let at: V3 | null = null;
+    if (name === "shown") {
+      // the plane on the screen now: tilt included, through the cursor
+      const a = axes();
+      vec = { u: physVecToTpl(alignment!, a.u), v: physVecToTpl(alignment!, a.v), normal: physVecToTpl(alignment!, a.n) };
+      vec = { u: roundV(vec.u), v: roundV(vec.v), normal: roundV(vec.normal) };
+      at = vs!.cursor;
+    } else vec = PRESETS[name];
+    l.view = {
+      kind, ...vec,
+      ...(kind === "plane" ? { locked: true } : {}),
+      slab_um: old.slab_um ?? 8,
+      ...(old.smooth_um ? { smooth_um: old.smooth_um } : {}),
+      ...(old.depth_range_um ? { depth_range_um: old.depth_range_um } : {}),
+    };
+    if (at) l.template_mm = tplOfIdx0(physToL0(info!, at));
+  }
+  edited(true);
+});
+const roundV = (v: V3): V3 => v.map((x) => Math.round(x * 1e4) / 1e4) as V3;
+const tplOfIdx0 = (p0: V3): V3 => roundMm(apply(inv(alignment!.tpl2idx0 as M4), p0));
+
+async function moveLandmark(pos0: V3) {
+  dl().template_mm = tplOfIdx0(pos0);
+  edited();
+  await redrawThumb(current);
+}
+
+$("ed-delete").addEventListener("click", () => {
+  if (!draft || draft.landmarks.length < 2 || !confirm(`Remove ${dl().id} from the protocol?`)) return;
+  draft.landmarks.splice(current, 1);
+  current = Math.min(current, draft.landmarks.length - 1);
+  edited(true);
+});
+const moveInList = (d: number) => {
+  const j = current + d;
+  if (!draft || j < 0 || j >= draft.landmarks.length) return;
+  const ls = draft.landmarks;
+  [ls[current], ls[j]] = [ls[j], ls[current]];
+  current = j;
+  edited(true);
+};
+$("ed-up").addEventListener("click", () => moveInList(-1));
+$("ed-down").addEventListener("click", () => moveInList(1));
+$("ed-add").addEventListener("click", async () => {
+  if (!draft || !vs) return;
+  let n = draft.landmarks.length + 1;
+  while (draft.landmarks.some((l) => l.id === `L${n}`)) n++;
+  const base = dl();
+  const l: DraftLandmark = {
+    id: `L${n}`, name: "new landmark", group: base.group, definition: "",
+    template_mm: tplOfIdx0(physToL0(info!, vs.cursor)), position0: [0, 0, 0], view: { kind: "ortho" }, clicks: ["point"],
+  };
+  draft.landmarks.splice(current + 1, 0, l);
+  current += 1;
+  $<HTMLSelectElement>("group-filter").value = "";
+  edited(true);
+  await redrawThumb(current);
+  $<HTMLInputElement>("ed-lm-id").select();
+});
+
+/** Display window of the whole template (1-99.5 % of the voxels inside), as the Python thumbnails. */
+async function templateWindow(): Promise<[number, number]> {
+  if (tplWindow) return tplWindow;
+  const level = info!.levels.length - 1;
+  const [nz, ny, nx] = info!.levels[level].shape;
+  const vol = await call<Volume>({ type: "box", box: { level, start: [0, 0, 0], stop: [nz, ny, nx] }, channel: proto!.image.channel });
+  const d = Float32Array.from(vol.data, (v) => (v > 0 ? v : NaN));
+  tplWindow = windowOf(d, 1, 99.5);
+  return tplWindow;
+}
+
+const THUMB_PX = 110;
+const THUMB_UM = 2000;
+
+/** Coronal, sagittal and axial 2 mm crops of the template around a landmark, as the protocols' reference_png. */
+async function thumbnail(i: number): Promise<string> {
+  const l = proto!.landmarks[i];
+  const o = orientationNow();
+  const c = l0ToPhys(info!, l.position0);
+  const [lo, hi] = await templateWindow();
+  const ss: Sampling[] = VIEWS.map((n) => ({ plane: orthoPlane(o, n, c), widthUm: THUMB_UM, px: THUMB_PX, slabUm: 0 }));
+  const box = chooseBlock(info!, ss, 16e6);
+  if (!box) throw new Error("landmark outside the image");
+  const vol = await call<Volume>({ type: "box", box, channel: proto!.image.channel });
+  const block: Block = { box, data: vol.data };
+  const cv = document.createElement("canvas");
+  cv.width = 3 * THUMB_PX;
+  cv.height = THUMB_PX;
+  const ctx = cv.getContext("2d")!;
+  ss.forEach((s, k) => {
+    const img = new Float32Array(THUMB_PX * THUMB_PX).fill(NaN);
+    sampleInto(info!, block, s, img);
+    const rgba = new Uint8ClampedArray(THUMB_PX * THUMB_PX * 4);
+    for (let j = 0; j < img.length; j++) {
+      const g = Number.isFinite(img[j]) ? Math.min(255, Math.max(0, ((img[j] - lo) * 255) / (hi - lo))) : 0;
+      rgba[4 * j] = rgba[4 * j + 1] = rgba[4 * j + 2] = g;
+      rgba[4 * j + 3] = 255;
+    }
+    ctx.putImageData(new ImageData(rgba, THUMB_PX, THUMB_PX), k * THUMB_PX, 0);
+    const x0 = k * THUMB_PX;
+    const h = THUMB_PX / 2;
+    ctx.strokeStyle = "lime";
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(x0 + h - 5, h);
+    ctx.lineTo(x0 + h + 5, h);
+    ctx.moveTo(x0 + h, h - 5);
+    ctx.lineTo(x0 + h, h + 5);
+    ctx.stroke();
+    ctx.font = "bold 8px system-ui";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = "#5aa0ff";
+    const [le, ri, to, bo] = VIEW_LABELS[VIEWS[k]];
+    ctx.fillText(le, x0 + 4, h);
+    ctx.fillText(ri, x0 + THUMB_PX - 4, h);
+    ctx.fillText(to, x0 + h, 5);
+    ctx.fillText(bo, x0 + h, THUMB_PX - 5);
+    ctx.fillStyle = "yellow";
+    ctx.textAlign = "left";
+    ctx.font = "8px system-ui";
+    ctx.fillText(["cor", "sag", "ax"][k], x0 + 2, 6);
+  });
+  return cv.toDataURL("image/png");
+}
+
+async function redrawThumb(i: number) {
+  try {
+    const png = await thumbnail(i);
+    draft!.landmarks[i].reference_png = png;
+    proto!.landmarks[i].reference_png = png;
+    if (i === current) {
+      $("lm-ref-fig").hidden = false;
+      $<HTMLImageElement>("lm-ref").src = png;
+    }
+    save();
+  } catch (e) {
+    $("lm-status").textContent = `Thumbnail of ${proto!.landmarks[i].id} failed: ${(e as Error).message}`;
+  }
+}
+$("ed-thumb").addEventListener("click", () => void redrawThumb(current));
+$("ed-thumbs").addEventListener("click", async () => {
+  if (!draft) return;
+  for (let i = 0; i < draft.landmarks.length; i++) {
+    $("lm-status").textContent = `Drawing thumbnails: ${i + 1} of ${draft.landmarks.length}…`;
+    await redrawThumb(i);
+  }
+  $("lm-status").textContent = `Drew ${draft.landmarks.length} thumbnails from ${sourceName}.`;
+});
+
+$("ed-save").addEventListener("click", async () => {
+  if (!draft || !loaded || !session) return;
+  const id = $<HTMLInputElement>("ed-id").value.trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(id)) return alert("The protocol id is letters, digits, '_', '-' or '.'.");
+  const missing = draft.landmarks.filter((l) => !l.reference_png).length;
+  if (missing && !confirm(`${missing} landmarks have no thumbnail (Redraw all thumbnails draws them). Save anyway?`)) return;
+  if (!templateSha) {
+    $("lm-status").textContent = `Checksum of ${sourceName}…`;
+    templateSha = await call<string>({ type: "sha256" }).catch(() => undefined);
+  }
+  const note = $<HTMLTextAreaElement>("ed-note").value.trim();
+  const { protocol, edits } = finalize(loaded, loadedSha, draft, {
+    id, author: session.rater, note: note || undefined, templateImage: sourceName, templateSha256: templateSha,
+  });
+  if (!edits.length && id === loaded.protocol && !confirm("No changes from the loaded protocol. Save a new revision anyway?")) return;
+  const text = JSON.stringify(protocol);
+  const name = protocolFileName(protocol);
+  download(name, text, "application/json");
+  // the template points for 3D Slicer, as the Python importer writes them
+  const pts = protocol.landmarks.map((l) => ({ label: l.id, ras: l.template_mm as [number, number, number] }));
+  setTimeout(() => download(name.replace(/\.json$/, ".mrk.json"), markupsJson(pts), "application/json"), 300);
+  setTimeout(() => download(name.replace(/\.json$/, ".fcsv"), fcsvText(pts), "text/plain"), 600);
+  // further edits start from the revision just saved
+  localStorage.removeItem(draftKey());
+  loaded = parseProtocol(text);
+  loadedText = text;
+  loadedSha = await sha256Hex(text);
+  loadedName = name;
+  draft = makeDraft(loaded);
+  rebuild();
+  $("protocol-label").textContent = `${loadedName} (${loaded.landmarks.length} landmarks, revision ${loaded.revision})`;
+  $<HTMLTextAreaElement>("ed-note").value = "";
+  save();
+  openLandmark(Math.min(current, proto!.landmarks.length - 1));
+  $("lm-status").textContent = `Saved ${name}, revision ${protocol.revision} (${edits.length} change${edits.length === 1 ? "" : "s"}), with .mrk.json and .fcsv of the template points.`;
+});
+
+// ---- placements from 3D Slicer -----------------------------------------------------------
+
+$("import-slicer").addEventListener("change", async (e) => {
+  const input = e.target as HTMLInputElement;
+  const fs = [...(input.files ?? [])];
+  input.value = "";
+  if (!fs.length || !session || !proto || !info || editing) return;
+  try {
+    const ref = fs.find((f) => /\.nii(\.gz)?$/i.test(f.name));
+    const mk = fs.filter((f) => f !== ref);
+    if (!mk.length) throw new Error("choose the markups files (.mrk.json or .fcsv) too");
+    let toIdx0: (ras: V3) => V3;
+    let how: string;
+    if (ref) {
+      const h = parseHeader(await gunzip(await ref.arrayBuffer()));
+      const [n0z, n0y, n0x] = info.levels[0].shape;
+      const f = refFactor([n0x, n0y, n0z], [h.dims[0], h.dims[1], h.dims[2]]);
+      toIdx0 = (ras) => refWorldToIdx0(h.affine as M4, f, ras);
+      how = `through ${ref.name} (level-0 voxels binned ${f.join(" × ")})`;
+    } else if (info.affine) {
+      toIdx0 = (ras) => apply(inv(info!.affine as M4), ras);
+      how = `in the world frame of ${sourceName}`;
+    } else {
+      throw new Error("choose the NIfTI the markups were placed on (e.g. SPIMquant's level-5 image) together with the markups files");
+    }
+    const pts = (await Promise.all(mk.map(async (f) => parseMarkups(await f.text(), f.name)))).flat();
+    const r = markupsToPlacements(pts, proto, toIdx0);
+    const ids = Object.keys(r.placements);
+    if (!ids.length) throw new Error(`no point matched a landmark of ${proto.protocol} (names: ${r.unmatched.slice(0, 8).join(", ")})`);
+    const shape = info.levels[0].shape;
+    const outside = ids.filter((id) => r.placements[id].clicks.some((c) => c.position0 && c.position0.some((v, a) => v < -0.5 || v > shape[2 - a] - 0.5)));
+    const replace = ids.filter((id) => (session!.placements[id]?.status ?? "todo") !== "todo");
+    if (replace.length && !confirm(`Replace the placements of ${replace.length} landmarks with the imported ones?`)) return;
+    Object.assign(session.placements, r.placements);
+    save();
+    openLandmark(current);
+    $("session-info").textContent +=
+      ` Imported ${r.matched} points (${ids.length} landmarks) ${how}.` +
+      (r.unmatched.length ? ` Not in the protocol: ${r.unmatched.join(", ")}.` : "") +
+      (outside.length ? ` Outside the image (wrong reference?): ${outside.join(", ")}.` : "");
+  } catch (err) {
+    alert(`Import failed: ${(err as Error).message}`);
+  }
+});
 
 window.addEventListener("beforeunload", () => save());

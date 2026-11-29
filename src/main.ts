@@ -26,7 +26,7 @@ import { call, setFolder } from "./client";
 import { app, emit, setStep, type Step } from "./app";
 import { maskOf } from "./registration/affine";
 import "./landmarks/alignment";
-import { loadProtocolFile } from "./landmarks/annotate";
+import { loadProtocolFiles } from "./landmarks/annotate";
 import { getRecord, updateRecord } from "./imagestore";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -558,8 +558,10 @@ document.addEventListener("drop", (e) => {
   const entry = item?.webkitGetAsEntry?.();
   if (entry?.isDirectory) openFolder(folderFromEntry(entry as FileSystemDirectoryEntry));
   else {
-    const file = e.dataTransfer?.files[0];
-    if (file && /\.json$/i.test(file.name)) void loadProtocolFile(file);
+    const files = [...(e.dataTransfer?.files ?? [])];
+    const file = files[0];
+    // protocols, and Slicer markups (one or many files) to make one
+    if (file && files.every((f) => /\.(json|fcsv)$/i.test(f.name))) void loadProtocolFiles(files);
     else if (file) openFile(file);
   }
 });

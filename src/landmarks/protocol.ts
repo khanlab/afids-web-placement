@@ -32,11 +32,34 @@ export interface Landmark {
   clicks: string[];
   reference_png?: string;
   hemi?: string;
+  /** earlier ids of this landmark (renamed in a later revision); placements under these still match */
+  aliases?: string[];
+}
+
+/** One saved revision of a protocol: what changed from the one it was derived from. */
+export interface Change {
+  revision: number;
+  date: string;
+  author: string;
+  note?: string;
+  edits: string[];
 }
 
 export interface Protocol {
   protocol: string;
+  /** schema version: 1 subject protocols, 2 template protocols */
   version: number;
+  /** revision of this protocol (1, 2, ...): raised on every saved edit */
+  revision?: number;
+  /** the protocol this one was edited from */
+  derived_from?: { protocol: string; revision?: number; sha256?: string };
+  /** change log, oldest first */
+  changes?: Change[];
+  /** template image the positions and thumbnails come from, and its checksum */
+  template_image?: string;
+  template_sha256?: string;
+  note?: string;
+  source?: unknown;
   /** "template": positions and view vectors in template space (RAS mm); the page
    * aligns the template to the image first. "subject" (default): voxel positions. */
   space?: "subject" | "template";
@@ -235,6 +258,7 @@ export function sidecar(proto: Protocol, s: Session, voxel0: V3, orientation: st
     Sources: [s.image],
     Protocol: proto.protocol,
     ProtocolVersion: proto.version,
+    ProtocolRevision: proto.revision ?? 1,
     Template: proto.template,
     Rater: s.rater,
     Session: s.session,

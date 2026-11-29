@@ -14,7 +14,7 @@ export interface ChannelInfo {
 }
 
 export interface ImageInfo {
-  format: "imaris" | "ome-zarr";
+  format: "imaris" | "ome-zarr" | "nifti";
   name: string;
   dtype: string;
   channels: ChannelInfo[];
@@ -24,6 +24,8 @@ export interface ImageInfo {
   orientation?: string;
   /** Other metadata worth showing (acquisition date, software, ...). */
   metadata: Record<string, string>;
+  /** NIfTI: level-0 voxel (x, y, z) -> world (RAS mm), row-major 4x4; the frame of template coordinates */
+  affine?: number[];
 }
 
 export type Voxels = Uint8Array | Uint16Array | Float32Array;

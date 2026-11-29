@@ -264,6 +264,18 @@ async function start(ctx: AlignContext, done: (a: Alignment) => void) {
     }
     draw();
   };
+  // a NIfTI in the template's world frame (the template itself): exact, from the header
+  const headerT = info.affine ? mul(toWorld, inv(info.affine as M4)) : null;
+  const useHeader = () => {
+    T = headerT!;
+    method = "header";
+    nudges = [];
+    overlap = undefined;
+    status("Alignment from the NIfTI header: the image is taken to be the template (its world frame is the template's). Accept to use it.");
+    draw();
+  };
+  $("align-header").hidden = !headerT;
+  $("align-header").onclick = useHeader;
   $("align-auto").onclick = () => void runAuto();
   $("align-refine").onclick = () => void runAuto(T);
   $("align-accept").onclick = () => {
@@ -277,14 +289,15 @@ async function start(ctx: AlignContext, done: (a: Alignment) => void) {
       tpl2world: T, tpl2idx0: mul(inv(toWorld), T), channel, method, nudges, overlap, created: new Date().toISOString() };
     const a = document.createElement("a");
     a.href = URL.createObjectURL(new Blob([JSON.stringify(al, null, 1)], { type: "application/json" }));
-    a.download = `${ctx.imageName.replace(/\.(ims|ozx|zip|ome\.zarr|zarr)$/i, "").replace(/_[A-Za-z0-9]+$/, "")}_from-${ctx.template.name}_to-image_desc-affine_xfm.json`;
+    a.download = `${ctx.imageName.replace(/\.(ims|ozx|zip|ome\.zarr|zarr|nii\.gz|nii)$/i, "").replace(/_[A-Za-z0-9]+$/, "")}_from-${ctx.template.name}_to-image_desc-affine_xfm.json`;
     a.click();
   };
   status(`Overview: level ${level}, ${(boxVoxels(box) / 1e6).toFixed(1)} M voxels.`);
   if (ctx.saved) {
     status("Using the saved alignment for this image. Nudge, refine, or accept.");
     draw();
-  } else await runAuto();
+  } else if (headerT && ctx.imageName.startsWith(`tpl-${ctx.template.name}_`)) useHeader();
+  else await runAuto();
 }
 
 const add3 = (a: V3, b: V3): V3 => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
