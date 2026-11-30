@@ -14,7 +14,8 @@ npm run build      # static site in dist/
 ```
 
 Reads Imaris `.ims` files, OME-Zarr folders (NGFF 0.4/0.5, dropped or chosen)
-and `.ozx` (zipped OME-Zarr). The overview is read from the finest pyramid level
+`.ozx` (zipped OME-Zarr) and NIfTI `.nii` / `.nii.gz` (read whole into memory,
+with a block-mean pyramid made in the worker). The overview is read from the finest pyramid level
 that fits 32M voxels per channel, stepping through axes much finer than the
 others (some pyramids never downsample z). The worker computes the projections
 along the three array axes once; the views of any orientation are flips and
@@ -53,8 +54,8 @@ and mirroring is a separate, confirmed step, since a mirrored brain looks normal
 The views stay fixed (same boxes, labels and scale); only the brain turns
 inside them.
 
-The starting orientation is the one stored in the file if there is one (OME-Zarr
-`xyz_orientation`, or the legacy `orientation` in Z, Y, X order, as zarrnii reads
+The starting orientation is the one stored in the file if there is one (NIfTI:
+from the header affine; OME-Zarr `xyz_orientation`, or the legacy `orientation` in Z, Y, X order, as zarrnii reads
 them). Otherwise a preset is chosen from what wrote the file
 (`DataSetInfo/ImarisDataSet` `Creator`):
 

@@ -15,6 +15,8 @@ Drag one of these onto the page, or use the buttons:
 - an Imaris file (`.ims`)
 - an OME-Zarr folder (`.ome.zarr`)
 - a zipped OME-Zarr (`.ozx`)
+- a NIfTI image (`.nii`, `.nii.gz`), e.g. a template or a downsampled image;
+  it is read into memory whole, so keep it to a few hundred MB
 
 A progress bar shows while the overview is read (a few seconds to a minute,
 depending on the image and the disk). Large files are fine: only a small part
