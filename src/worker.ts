@@ -14,12 +14,29 @@ import ZipFileStore from "@zarrita/storage/zip";
 import type { AsyncReadable } from "@zarrita/storage";
 import { ImsReader } from "./readers/ims";
 import { OmeZarrReader } from "./readers/omezarr";
-import { overviewToLevel0, type ImageReader, type ReadPlan, type Volume } from "./readers/types";
+import { NiftiReader } from "./readers/nifti";
+import { overviewToLevel0, type Box, type ImageReader, type ReadPlan, type Volume } from "./readers/types";
 import { arrayMips, autoWindow, type Mips } from "./views";
 import { analyseChannel, chooseSites, readZoom, type ChannelAnalysis, type ChannelMetrics, type Site, type Zoom } from "./analysis/channel";
 import { logCorrelation } from "./analysis/metrics";
 import { measurePsf, measureSides, psfCost, psfPoints, sidePoints, type PsfResult, type SidesResult } from "./analysis/run";
 import type { Shape } from "./analysis/mask";
+import { registerAffine, type Grid, type M4, type RegResult } from "./registration/affine";
+import { loadNifti } from "./registration/nifti";
+
+export type { RegResult };
+
+/** templates loaded for registration, by URL */
+const templates = new Map<string, Grid>();
+async function templateGrid(url: string): Promise<Grid> {
+  let g = templates.get(url);
+  if (!g) {
+    const n = await loadNifti(url);
+    g = { dims: n.dims, data: n.data, vox2world: n.affine };
+    templates.set(url, g);
+  }
+  return g;
+}
 
 export type Source = { kind: "file"; file: File } | { kind: "folder"; name: string };
 
@@ -31,6 +48,9 @@ export type Request =
   | { id: number; type: "zoom"; level0: Shape; channel: number }
   | { id: number; type: "psf-plan"; channel: number; points: number; sides: 1 | 2 | null }
   | { id: number; type: "psf"; channel: number; points: number; sides: 1 | 2 | null }
+  | { id: number; type: "box"; box: Box; channel: number }
+  | { id: number; type: "register"; grid: Grid; template: { anat: string; mask: string }; init?: M4 }
+  | { id: number; type: "sha256" }
   | { id: number; type: "cancel" };
 
 export interface PsfPlan {
@@ -103,7 +123,11 @@ function rootEntries<T>(entries: Record<string, T>): Record<string, T> {
 
 // ---- requests ----------------------------------------------------------------
 
+/** the file open, for its checksum */
+let openFile: File | null = null;
+
 async function open(source: Source) {
+  openFile = source.kind === "file" ? source.file : null;
   reader?.close();
   reader = null;
   analyses = [];
@@ -121,8 +145,10 @@ async function open(source: Source) {
     reader = new ImsReader(new h5wasm.File(`${dir}/${file.name}`, "r"), file.name);
   } else if (name.endsWith(".ozx") || name.endsWith(".zip")) {
     reader = await OmeZarrReader.open(ZipFileStore.fromBlob(file, { transformEntries: rootEntries }), file.name);
+  } else if (name.endsWith(".nii") || name.endsWith(".nii.gz")) {
+    reader = await NiftiReader.fromFile(file);
   } else {
-    throw new Error(`Cannot read ${file.name}: drop an Imaris .ims file, an OME-Zarr folder or an .ozx file`);
+    throw new Error(`Cannot read ${file.name}: drop an Imaris .ims file, an OME-Zarr folder, an .ozx file or a NIfTI (.nii, .nii.gz)`);
   }
   return reader.info;
 }
@@ -178,6 +204,22 @@ self.onmessage = async (e: MessageEvent<Request | FetchReply>) => {
         ),
       );
       reply(m);
+    } else if (msg.type === "sha256") {
+      // of the file as stored (as sha256sum gives), e.g. to record the template a protocol was made on
+      if (!openFile) throw new Error("No single file open");
+      const h = await crypto.subtle.digest("SHA-256", await openFile.arrayBuffer());
+      reply([...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, "0")).join(""));
+    } else if (msg.type === "box") {
+      // a block at one level, for the landmark page (needs no overview)
+      if (!reader) throw new Error("No image open");
+      const vol = await reader.readBox(msg.box, msg.channel);
+      reply(vol, [vol.data.buffer as ArrayBuffer]);
+    } else if (msg.type === "register") {
+      const tpl = await templateGrid(msg.template.anat);
+      const mask = await templateGrid(msg.template.mask);
+      const log: string[] = [];
+      const res = registerAffine(tpl, mask, msg.grid, { init: msg.init, log: (m) => log.push(m) });
+      reply({ ...res, log });
     } else if (msg.type === "sites") {
       reply(chooseSites(analyses[msg.channel], need(), msg.bright, msg.dim));
     } else if (msg.type === "zoom") {

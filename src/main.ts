@@ -21,6 +21,13 @@ import { ZoomPanel } from "./panels/zooms";
 import { PsfPanel, SIDE_COLORS } from "./panels/psf";
 import { rasAxisMap } from "./orientation";
 import { renderMetrics } from "./panels/metrics";
+import { folderFromEntry, folderFromFileList, folderFromHandle, type Folder } from "./folders";
+import { call, setFolder } from "./client";
+import { app, emit, setStep, type Step } from "./app";
+import { maskOf } from "./registration/affine";
+import "./landmarks/alignment";
+import { loadProtocolFiles } from "./landmarks/annotate";
+import { getRecord, updateRecord } from "./imagestore";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -37,88 +44,6 @@ const idle = () => ($("busy").hidden = true);
 
 // ---- folders: files read on request of the worker --------------------------------
 
-/** A dropped or chosen folder: reads files by relative path. */
-interface Folder {
-  name: string;
-  read(path: string): Promise<File | null>;
-}
-
-function folderFromEntry(dir: FileSystemDirectoryEntry): Folder {
-  return {
-    name: dir.name,
-    read: (path) =>
-      new Promise((resolve) =>
-        dir.getFile(
-          path,
-          {},
-          (entry) => (entry as FileSystemFileEntry).file(resolve, () => resolve(null)),
-          () => resolve(null),
-        ),
-      ),
-  };
-}
-
-function folderFromHandle(dir: FileSystemDirectoryHandle): Folder {
-  return {
-    name: dir.name,
-    async read(path) {
-      try {
-        const parts = path.split("/");
-        let d = dir;
-        for (const p of parts.slice(0, -1)) d = await d.getDirectoryHandle(p);
-        return await (await d.getFileHandle(parts[parts.length - 1])).getFile();
-      } catch {
-        return null;
-      }
-    },
-  };
-}
-
-/** From an <input webkitdirectory>, which lists every file up front. */
-function folderFromFileList(files: FileList): Folder {
-  const byPath = new Map<string, File>();
-  let name = "";
-  for (const f of Array.from(files)) {
-    const [root, ...rest] = f.webkitRelativePath.split("/");
-    name = root;
-    byPath.set(rest.join("/"), f);
-  }
-  return { name, read: async (path) => byPath.get(path) ?? null };
-}
-
-let folder: Folder | null = null;
-
-// ---- worker -------------------------------------------------------------------
-
-const worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
-let nextId = 0;
-const pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void; progress?: (f: number) => void }>();
-
-worker.onmessage = async (e) => {
-  const msg = e.data as Notice | { id: number; result?: any; error?: string };
-  if ("type" in msg && msg.type === "progress") return pending.get(msg.id)?.progress?.(msg.fraction);
-  if ("type" in msg && msg.type === "fetch") {
-    const file = folder ? await folder.read(msg.key) : null;
-    const bytes = file ? await file.arrayBuffer() : null;
-    const reply: FetchReply = { type: "fetched", fetchId: msg.fetchId, bytes };
-    worker.postMessage(reply, bytes ? [bytes] : []);
-    return;
-  }
-  const { id, result, error } = msg as { id: number; result?: any; error?: string };
-  const p = pending.get(id);
-  pending.delete(id);
-  if (error) p?.reject(new Error(error));
-  else p?.resolve(result);
-};
-
-type Body = Request extends infer R ? (R extends any ? Omit<R, "id"> : never) : never;
-function call<T>(body: Body, progress?: (f: number) => void): Promise<T> {
-  const id = nextId++;
-  return new Promise((resolve, reject) => {
-    pending.set(id, { resolve, reject, progress });
-    worker.postMessage({ ...body, id });
-  });
-}
 
 // ---- state --------------------------------------------------------------------
 
@@ -187,6 +112,15 @@ async function open(source: Source, size: number | null) {
     state.orientation = suggested.orientation;
     state.channels = [];
     $<HTMLInputElement>("confirmed").checked = false;
+    $("orientation-note").textContent = "";
+    // an orientation confirmed before for this image comes back
+    const rec = getRecord(name, info.levels[0].shape);
+    if (rec?.orientationConfirmed && rec.orientation && isValid(rec.orientation)) {
+      state.orientation = rec.orientation;
+      $<HTMLInputElement>("confirmed").checked = true;
+      $("orientation-note").textContent = `Confirmed before (${(rec.orientationUpdated ?? "").slice(0, 10)}).`;
+    }
+    $("next-step").hidden = !$<HTMLInputElement>("confirmed").checked;
 
     const n = info.channels.length;
     for (let c = 0; c < n; c++) {
@@ -205,7 +139,23 @@ async function open(source: Source, size: number | null) {
       });
     }
     $("drop").hidden = true;
-    $("app").hidden = false;
+    app.name = name;
+    app.info = info;
+    app.orientation = state.orientation;
+    app.orientationConfirmed = $<HTMLInputElement>("confirmed").checked;
+    app.stains = state.channels.map((ch) => ch.stain);
+    // coverage on a subsample (~200 k voxels): enough for a fraction, and Otsu sorts its input
+    app.coverage = state.channels.map((ch) => {
+      const d = ch.volume.data;
+      const step = Math.max(1, Math.floor(d.length / 2e5));
+      const sub = new Float32Array(Math.ceil(d.length / step));
+      for (let i = 0, k = 0; i < d.length; i += step) sub[k++] = d[i];
+      const m = maskOf({ dims: [sub.length, 1, 1], data: sub, vox2world: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] });
+      return m.data.reduce((a, b) => a + b, 0) / m.data.length;
+    });
+    $("stepbar").hidden = false;
+    emit("image");
+    setStep("check");
     showInfo();
     showChannels();
     showOrientation();
@@ -263,7 +213,10 @@ function showChannels() {
     name.type = "text";
     name.value = ch.stain;
     name.placeholder = `Channel ${c}: stain?`;
-    name.oninput = () => (ch.stain = name.value.trim());
+    name.oninput = () => {
+      ch.stain = name.value.trim();
+      app.stains[c] = ch.stain;
+    };
     row.append(vis, sw, name);
     box.append(row);
   });
@@ -288,6 +241,7 @@ function showOrientation() {
 function setOrientation(s: string) {
   state.orientation = s;
   $<HTMLInputElement>("confirmed").checked = false;
+  saveOrientation();
   updateOrientation();
   render();
 }
@@ -566,19 +520,27 @@ $("export").onclick = () => {
 };
 
 $("close").onclick = () => {
-  $("app").hidden = true;
+  for (const id of ["app", "align", "annotate", "stepbar"]) $(id).hidden = true;
+  (document.querySelector('#stepbar [data-step="annotate"]') as HTMLElement).hidden = true;
+  $("protocol-label").textContent = "";
   $("drop").hidden = false;
+  app.info = null;
+  app.name = "";
+  emit("image");
 };
+
+document.querySelectorAll<HTMLButtonElement>("#stepbar [data-step]").forEach((b) => (b.onclick = () => setStep(b.dataset.step as Step)));
+$("next-step").onclick = () => setStep("align");
 
 // ---- choosing and dropping ------------------------------------------------------------
 
 function openFile(file: File) {
-  folder = null;
+  setFolder(null);
   open({ kind: "file", file }, file.size);
 }
 
 function openFolder(f: Folder) {
-  folder = f;
+  setFolder(f);
   open({ kind: "folder", name: f.name }, null);
 }
 
@@ -596,8 +558,11 @@ document.addEventListener("drop", (e) => {
   const entry = item?.webkitGetAsEntry?.();
   if (entry?.isDirectory) openFolder(folderFromEntry(entry as FileSystemDirectoryEntry));
   else {
-    const file = e.dataTransfer?.files[0];
-    if (file) openFile(file);
+    const files = [...(e.dataTransfer?.files ?? [])];
+    const file = files[0];
+    // protocols, and Slicer markups (one or many files) to make one
+    if (file && files.every((f) => /\.(json|fcsv)$/i.test(f.name))) void loadProtocolFiles(files);
+    else if (file) openFile(file);
   }
 });
 
@@ -619,3 +584,21 @@ $<HTMLInputElement>("folder-input").onchange = (e) => {
   const files = (e.target as HTMLInputElement).files;
   if (files?.length) openFolder(folderFromFileList(files));
 };
+
+/** Keeps the orientation for the landmark page and later sessions (only on the user's changes). */
+function saveOrientation() {
+  if (!state.name || !state.info) return;
+  const confirmed = $<HTMLInputElement>("confirmed").checked;
+  updateRecord(state.name, {
+    shape0: state.info.levels[0].shape,
+    orientation: state.orientation,
+    orientationConfirmed: confirmed,
+    orientationUpdated: new Date().toISOString(),
+  });
+  $("orientation-note").textContent = confirmed ? "Saved in this browser." : "";
+  $("next-step").hidden = !confirmed;
+  app.orientation = state.orientation;
+  app.orientationConfirmed = confirmed;
+  emit("orientation");
+}
+$<HTMLInputElement>("confirmed").addEventListener("change", saveOrientation);
