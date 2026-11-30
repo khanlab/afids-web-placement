@@ -49,7 +49,7 @@ export type Request =
   | { id: number; type: "psf-plan"; channel: number; points: number; sides: 1 | 2 | null }
   | { id: number; type: "psf"; channel: number; points: number; sides: 1 | 2 | null }
   | { id: number; type: "box"; box: Box; channel: number }
-  | { id: number; type: "register"; grid: Grid; template: { anat: string; mask: string }; init?: M4 }
+  | { id: number; type: "register"; grid: Grid; template: { anat: string; mask: string; headMask?: string; resMm?: [number, number]; linearMask?: boolean }; init?: M4 }
   | { id: number; type: "sha256" }
   | { id: number; type: "cancel" };
 
@@ -218,7 +218,8 @@ self.onmessage = async (e: MessageEvent<Request | FetchReply>) => {
       const tpl = await templateGrid(msg.template.anat);
       const mask = await templateGrid(msg.template.mask);
       const log: string[] = [];
-      const res = registerAffine(tpl, mask, msg.grid, { init: msg.init, log: (m) => log.push(m) });
+      const headMask = msg.template.headMask ? await templateGrid(msg.template.headMask) : undefined;
+      const res = registerAffine(tpl, mask, msg.grid, { init: msg.init, log: (m) => log.push(m), resMm: msg.template.resMm, headMask, linearMask: msg.template.linearMask });
       reply({ ...res, log });
     } else if (msg.type === "sites") {
       reply(chooseSites(analyses[msg.channel], need(), msg.bright, msg.dim));

@@ -212,8 +212,14 @@ export function otsu(data: Float32Array): number {
  * nuclei, vessels), and Otsu on raw values splits those off instead of the
  * tissue from the dark background.
  */
-export function maskOf(g: Grid, threshold?: number): Grid {
+export function maskOf(g: Grid, threshold?: number, linear = false): Grid {
   const data = new Float32Array(g.data.length);
+  if (linear) {
+    // MRI: tissue vs background noise; on log values the noise floor splits off instead
+    const t = otsu(g.data);
+    for (let i = 0; i < data.length; i++) data[i] = g.data[i] > t ? 1 : 0;
+    return { ...g, data };
+  }
   if (threshold !== undefined) {
     for (let i = 0; i < data.length; i++) data[i] = g.data[i] > threshold ? 1 : 0;
     return { ...g, data };
@@ -224,6 +230,36 @@ export function maskOf(g: Grid, threshold?: number): Grid {
   const t = otsu(lg);
   for (let i = 0; i < data.length; i++) data[i] = lg[i] > t ? 1 : 0;
   return { ...g, data };
+}
+
+/**
+ * The top of a head mask (world z, S) and the centroid and spread of the mask in
+ * the slab `depthMm` below it: heads differ most below the skull (neck, face,
+ * and how far the field of view reaches), so MRI starts from the vault. The top
+ * is the highest plane with at least `minArea` mm² of mask (noise ignored).
+ */
+function vault(g: Grid, depthMm: number, minArea = 400): { top: number; c: [number, number, number]; sd: [number, number, number] } {
+  const [nx, ny, nz] = g.dims;
+  const vs = voxelMm(g);
+  const area = vs[0] * vs[1] * vs[2] / Math.max(...vs); // rough area of a voxel across z
+  const bin = Math.max(...vs);
+  const counts = new Map<number, number>();
+  const zs = new Float32Array(g.data.length).fill(NaN);
+  for (let z = 0; z < nz; z++)
+    for (let y = 0; y < ny; y++)
+      for (let x = 0; x < nx; x++) {
+        const i = x + nx * (y + ny * z);
+        if (g.data[i] <= 0.5) continue;
+        const wz = apply(g.vox2world, [x, y, z])[2];
+        zs[i] = wz;
+        const b = Math.round(wz / bin);
+        counts.set(b, (counts.get(b) ?? 0) + 1);
+      }
+  let top = -Infinity;
+  for (const [b, c] of counts) if (c * area >= minArea && b * bin > top) top = b * bin;
+  const sel = { ...g, data: Float32Array.from(zs, (v) => (v >= top - depthMm ? 1 : 0)) };
+  const m = moments(sel);
+  return { top, c: m.c, sd: m.sd };
 }
 
 function moments(g: Grid): { c: [number, number, number]; sd: [number, number, number]; n: number } {
@@ -292,6 +328,19 @@ interface Samples {
   pts: Float32Array;
   /** template values at the points */
   val: Float32Array;
+}
+
+/** Samples above a world z (S). */
+function keepAbove(s: Samples, z: number): Samples {
+  const keep: number[] = [];
+  for (let k = 0; k < s.val.length; k++) if (s.pts[3 * k + 2] >= z) keep.push(k);
+  const pts = new Float32Array(3 * keep.length);
+  const val = new Float32Array(keep.length);
+  keep.forEach((k, j) => {
+    pts.set(s.pts.subarray(3 * k, 3 * k + 3), 3 * j);
+    val[j] = s.val[k];
+  });
+  return { pts, val };
 }
 
 function samplePoints(tpl: Grid, mask: Grid | null, n: number, seed = 1): Samples {
@@ -428,24 +477,37 @@ export interface RegOptions {
   log?: (msg: string) => void;
   /** refine from this transform (template -> subject world): skips the start and the mask stage */
   init?: M4;
+  /** coarse and fine resolutions (mm); default 0.2, 0.1 (mouse). Every other length scales with them. */
+  resMm?: [number, number];
+  /** template head mask, for subjects whose automatic mask is the head (MRI): used by the mask stage */
+  headMask?: Grid;
+  /** subject mask by Otsu on linear intensity (MRI) rather than log intensity (fluorescence) */
+  linearMask?: boolean;
 }
 
 /**
  * @param tpl template intensity grid, @param tplMask its brain mask, @param sub subject grid
  * (any resolution; downsampled here).
  */
+const fmtRes = (mm: number) => (mm >= 1 ? `${mm} mm` : `${Math.round(mm * 1000)} um`);
+
 export function registerAffine(tpl: Grid, tplMask: Grid, sub: Grid, opt: RegOptions = {}): RegResult {
   const log = opt.log ?? (() => {});
   const stages: RegResult["stages"] = [];
   const t0 = performance.now();
+  const [rc, rf] = opt.resMm ?? [0.2, 0.1];
+  const k = rc / 0.2; // lengths relative to the mouse settings
   // subject pyramid
-  const sub400 = blur(toResolution(sub, 0.2), 0.2);
-  const subMask = maskOf(sub400);
-  const subMaskSm = blur(subMask, 0.3);
-  const tpl200 = toResolution(tpl, 0.2);
-  const tplMask200 = toResolution(tplMask, 0.2);
-  const tplMaskSm = blur(maskOf(tplMask200, 0.5), 0.3);
-  const mt = moments(maskOf(tplMask200, 0.5));
+  const sub400 = blur(toResolution(sub, rc), rc);
+  const lin = opt.linearMask ?? false;
+  const subMask = maskOf(sub400, undefined, lin);
+  const subMaskSm = blur(subMask, 1.5 * rc);
+  const tpl200 = toResolution(tpl, rc);
+  const tplMask200 = toResolution(tplMask, rc);
+  // the mask stage matches like with like: brain to brain, or head to head
+  const stageMask200 = opt.headMask ? toResolution(opt.headMask, rc) : tplMask200;
+  const tplMaskSm = blur(maskOf(stageMask200, 0.5), 1.5 * rc);
+  const mt = moments(maskOf(stageMask200, 0.5));
   const ms = moments(subMask);
   // The search is over D(p), composed with a fixed T0: T = D(p) T0. Without an
   // initial transform, T0 = identity and p starts from the moments; with one,
@@ -453,45 +515,74 @@ export function registerAffine(tpl: Grid, tplMask: Grid, sub: Grid, opt: RegOpti
   const T0: M4 = opt.init ?? [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
   const center = opt.init ? apply(T0, mt.c) : mt.c;
   const full = (q: Params) => mul(matrixOf(q, center), T0);
-  let p: Params = opt.init ? new Array(12).fill(0) : [ms.c[0] - mt.c[0], ms.c[1] - mt.c[1], ms.c[2] - mt.c[2], 0, 0, 0,
+  const pMoments: Params = [ms.c[0] - mt.c[0], ms.c[1] - mt.c[1], ms.c[2] - mt.c[2], 0, 0, 0,
     Math.log(ms.sd[0] / mt.sd[0]), Math.log(ms.sd[1] / mt.sd[1]), Math.log(ms.sd[2] / mt.sd[2]), 0, 0, 0];
-  const steps = [0.4, 0.4, 0.4, 0.06, 0.06, 0.06, 0.05, 0.05, 0.05, 0.03, 0.03, 0.03];
-  const minS = [0.01, 0.01, 0.01, 0.002, 0.002, 0.002, 0.002, 0.002, 0.002, 0.002, 0.002, 0.002];
+  const steps = [0.4 * k, 0.4 * k, 0.4 * k, 0.06, 0.06, 0.06, 0.05, 0.05, 0.05, 0.03, 0.03, 0.03];
+  const minS = [0.01 * k, 0.01 * k, 0.01 * k, 0.002, 0.002, 0.002, 0.002, 0.002, 0.002, 0.002, 0.002, 0.002];
   let ta = performance.now();
   let r: { p: Params; f: number; evals: number };
-  if (!opt.init) {
-    log(`init: translation ${p.slice(0, 3).map((v) => v.toFixed(2)).join(", ")} mm, scale ${p.slice(6, 9).map((v) => Math.exp(v).toFixed(2)).join(", ")}`);
-    // stage 1: masks
-    const w2v400 = inv(subMaskSm.vox2world);
-    const sMask = samplePoints(tplMaskSm, null, 12000, 7);
-    r = patternSearch((q) => ssd(subMaskSm, w2v400, full(q), sMask), p, steps, minS,
-      [true, true, true, true, true, true, true, true, true, false, false, false]);
-    p = r.p;
-    stages.push({ name: "masks", cost: r.f, evals: r.evals, ms: performance.now() - ta });
-    log(`masks: cost ${r.f.toFixed(4)} after ${r.evals} evaluations`);
-  }
 
   // stages 2-3: mutual information
-  for (const [name, res, n, scaleSteps] of [["MI 200 um", 0.2, 15000, 0.5], ["MI 100 um", 0.1, 25000, 0.25]] as const) {
+  const mi = [[`MI ${fmtRes(rc)}`, rc, 15000, 0.5], [`MI ${fmtRes(rf)}`, rf, 25000, 0.25]] as const;
+  const miStage = (q0: Params, i: number, tag = "") => {
+    const [name, res, n, scaleSteps] = mi[i];
     ta = performance.now();
     const raw = blur(toResolution(sub, res), res);
-    const s = flatten(raw, maskOf(raw));
-    const tg = res >= 0.2 ? blur(tpl200, 0.1) : tpl;
-    const tm = res >= 0.2 ? tplMask200 : tplMask;
+    const s = flatten(raw, maskOf(raw, undefined, lin), 5 * rc);
+    const tg = res >= rc ? blur(tpl200, 0.5 * rc) : tpl;
+    const tm = res >= rc ? tplMask200 : tplMask;
     // samples: inside the template brain only (the background boundary is the masks' job)
     const smp = samplePoints(tg, maskOf(tm, 0.5), n, 11);
     const sr = range(s.data);
     const tr = range(smp.val);
     const w2v = inv(s.vox2world);
-    r = patternSearch((q) => negMI(s, w2v, full(q), smp, sr, tr), p,
+    const rr = patternSearch((q) => negMI(s, w2v, full(q), smp, sr, tr), q0,
       steps.map((v) => v * scaleSteps * (opt.init ? 0.5 : 1)), minS, new Array(12).fill(true));
-    p = r.p;
-    stages.push({ name, cost: r.f, evals: r.evals, ms: performance.now() - ta });
-    log(`${name}: MI ${(-r.f).toFixed(4)} after ${r.evals} evaluations`);
+    stages.push({ name: name + tag, cost: rr.f, evals: rr.evals, ms: performance.now() - ta });
+    log(`${name}${tag}: MI ${(-rr.f).toFixed(4)} after ${rr.evals} evaluations`);
+    return rr;
+  };
+
+  let p: Params;
+  if (opt.init) {
+    p = miStage(new Array(12).fill(0), 0).p;
+  } else {
+    // starts: the moments of the masks; for heads also the vaults (the top 100 mm), since
+    // scans differ most below the skull (neck, face, field of view). The start whose coarse
+    // MI is best goes on to the fine stage.
+    const VAULT = 100;
+    const starts: { tag: string; p: Params; above: number | null }[] = [{ tag: "", p: pMoments, above: null }];
+    if (opt.headMask) {
+      const tv = vault(maskOf(stageMask200, 0.5), VAULT);
+      const sv = vault(subMask, VAULT);
+      const ls = Math.log((sv.sd[0] / tv.sd[0] + sv.sd[1] / tv.sd[1]) / 2);
+      // x' = s (x - c) + c + t: vault centroids meet in x, y and the tops in z
+      const s = Math.exp(ls);
+      const t = (a: number, b: number, i: number) => b - center[i] - s * (a - center[i]);
+      starts[0].tag = " (head)";
+      starts.push({ tag: " (vault)", p: [t(tv.c[0], sv.c[0], 0), t(tv.c[1], sv.c[1], 1), t(tv.top, sv.top, 2), 0, 0, 0, ls, ls, ls, 0, 0, 0], above: tv.top - VAULT });
+    }
+    const w2v400 = inv(subMaskSm.vox2world);
+    let best: { p: Params; f: number } | null = null;
+    for (const st of starts) {
+      log(`init${st.tag}: translation ${st.p.slice(0, 3).map((v) => v.toFixed(2)).join(", ")} mm, scale ${st.p.slice(6, 9).map((v) => Math.exp(v).toFixed(2)).join(", ")}`);
+      // stage 1: masks
+      ta = performance.now();
+      let sMask = samplePoints(tplMaskSm, null, st.above !== null ? 30000 : 12000, 7);
+      if (st.above !== null) sMask = keepAbove(sMask, st.above);
+      r = patternSearch((q) => ssd(subMaskSm, w2v400, full(q), sMask), st.p, steps, minS,
+        [true, true, true, true, true, true, true, true, true, false, false, false]);
+      stages.push({ name: "masks" + st.tag, cost: r.f, evals: r.evals, ms: performance.now() - ta });
+      log(`masks${st.tag}: cost ${r.f.toFixed(4)} after ${r.evals} evaluations`);
+      const m = miStage(r.p, 0, st.tag);
+      if (!best || m.f < best.f) best = m;
+    }
+    p = best!.p;
   }
+  p = miStage(p, 1).p;
   const T = full(p);
-  // overlap of the template brain with the subject mask
-  const sm2 = samplePoints(tplMask200, tplMask200, 5000, 3);
+  // overlap of the template brain (or head) with the subject mask
+  const sm2 = samplePoints(stageMask200, stageMask200, 5000, 3);
   const M = mul(inv(subMask.vox2world), T);
   let inside = 0;
   for (let k = 0; k < sm2.val.length; k++) {

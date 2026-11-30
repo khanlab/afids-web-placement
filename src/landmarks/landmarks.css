@@ -50,6 +50,9 @@ input.narrow { width: 4em; }
 .stepbar .spacer { flex: 1; }
 #annotate-start h2 { margin-bottom: 4px; }
 
+/* AC-PC */
+.acpc-info { font-size: 13px; padding: 6px 8px; border-left: 3px solid #5aa0ff; background: rgba(90, 160, 255, 0.08); }
+
 /* protocol editor */
 .lm-edit { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; padding: 8px; border: 1px dashed rgba(127, 127, 127, 0.5); border-radius: 6px; }
 .lm-edit input.wide { width: 22em; }

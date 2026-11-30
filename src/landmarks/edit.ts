@@ -90,7 +90,10 @@ export function finalize(
     ...(head as Protocol),
     protocol: meta.id,
     revision,
-    derived_from: { protocol: parent.protocol, revision: parent.revision ?? 1, ...(parentSha256 ? { sha256: parentSha256 } : {}) },
+    // an import not saved before (revision 0) has its source instead of a parent
+    ...(parent.revision === 0
+      ? { derived_from: undefined }
+      : { derived_from: { protocol: parent.protocol, revision: parent.revision ?? 1, ...(parentSha256 ? { sha256: parentSha256 } : {}) } }),
     template_image: meta.templateImage ?? draft.template_image,
     ...(meta.templateSha256 ? { template_sha256: meta.templateSha256 } : {}),
     changes: [

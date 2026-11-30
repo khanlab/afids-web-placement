@@ -20,6 +20,8 @@ export const app = {
   coverage: [] as number[],
   /** accepted alignments, by template */
   alignments: {} as Record<string, Alignment>,
+  /** template named by the loaded protocol, if any */
+  protocolTemplate: undefined as string | undefined,
   step: "check" as Step,
 };
 

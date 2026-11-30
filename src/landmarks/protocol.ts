@@ -72,6 +72,8 @@ export interface Protocol {
     voxel_size0_um_xyz?: V3;
   };
   init?: Record<string, unknown>;
+  /** AC-PC space (AFIDs): placed first, then the views turn to AC-PC axes */
+  acpc?: import("./acpc").AcpcDef;
   landmarks: Landmark[];
 }
 
@@ -252,7 +254,7 @@ export function markupsJson(pts: WorldPoint[]): string {
 }
 
 /** JSON sidecar of the landmarks TSV. */
-export function sidecar(proto: Protocol, s: Session, voxel0: V3, orientation: string): string {
+export function sidecar(proto: Protocol, s: Session, voxel0: V3, orientation: string, affine?: number[], acpc?: Record<string, unknown>): string {
   return JSON.stringify({
     Description: "Manual anatomical landmarks placed with the mind-spim-qc landmark page.",
     Sources: [s.image],
@@ -267,8 +269,12 @@ export function sidecar(proto: Protocol, s: Session, voxel0: V3, orientation: st
       "x_um, y_um, z_um are the index times the voxel size (array axes, no orientation).",
     VoxelSize0_um_xyz: voxel0,
     OrientationStringXYZ: orientation,
-    SlicerFiles: "The .fcsv and .mrk.json files hold the same points in RAS mm: world = orientation-signed index times voxel size, " +
-      "origin at level-0 voxel (0, 0, 0).",
+    SlicerFiles: affine
+      ? "The .fcsv and .mrk.json files hold the same points in RAS mm of the NIfTI header (world = VoxelToWorld x index)."
+      : "The .fcsv and .mrk.json files hold the same points in RAS mm: world = orientation-signed index times voxel size, " +
+        "origin at level-0 voxel (0, 0, 0).",
+    ...(affine ? { VoxelToWorld: [affine.slice(0, 4), affine.slice(4, 8), affine.slice(8, 12), affine.slice(12, 16)] } : {}),
     Alignment: s.alignment ?? null,
+    ...(acpc ? { ACPC: { ...acpc, Frame: affine ? "NIfTI header world (scanner RAS mm)" : "page world (RAS mm, origin at voxel 0)" } } : {}),
   }, null, 1);
 }

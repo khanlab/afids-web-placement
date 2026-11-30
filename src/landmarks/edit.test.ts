@@ -150,6 +150,7 @@ describe("3D Slicer markups", () => {
     const { protocol } = markupsToProtocol(files, { id: "fTRE", template: "ABAv3", namesFromFiles: true });
     expect(protocol.landmarks.map((l) => [l.id, l.hemi, l.template_mm])).toEqual([["AC", "", [-1, 0, 0]], ["x", "", [0, -1, 0]]]);
     expect(parseProtocol(JSON.stringify(protocol)).space).toBe("template");
+    expect(protocol.revision).toBe(0);
   });
   it("maps reference-image points to level-0 voxels (inverse of SPIMquant level0_to_world)", () => {
     // level-5 reference: 32x binned, 64 um voxels, RAS
@@ -175,5 +176,19 @@ describe("3D Slicer markups", () => {
     expect(r.placements.AC.clicks).toEqual([{ label: "point", position0: [10, 20, 30] }]);
     expect(r.placements.S1.clicks.map((c) => c.label)).toEqual(["pia", "WM"]);
     expect(r.unmatched).toEqual(["other"]);
+  });
+  it("reads AFIDs files: numbered labels, names in the description", () => {
+    const t = "# Markups fiducial file version = 4.10\n# CoordinateSystem = 0\n# columns = id,x,y,z,ow,ox,oy,oz,vis,sel,lock,label,desc,associatedNodeID\n" +
+      "1,-0.2,2.7,-4.9,0,0,0,1,1,1,1,1,AC\n6,10,-20,-5,0,0,0,1,1,1,1,6,Right Superior LMS\n23,-30,0,-20,0,0,0,1,1,1,1,23,L. Sup. AM Temporal Horn\n";
+    const pts = parseMarkups(t, "tpl-MNI152NLin2009cAsym_res-01_desc-groundtruth_afids.fcsv");
+    const { protocol, renamed } = markupsToProtocol(pts, { id: "afids", template: "MNI152NLin2009cAsym" });
+    expect(protocol.landmarks.map((l) => [l.id, l.name, l.hemi])).toEqual([
+      ["AFID01", "AC", "mid"], ["AFID06", "Right Superior LMS", "R"], ["AFID23", "L. Sup. AM Temporal Horn", "L"],
+    ]);
+    expect(renamed).toEqual([]);
+    const subj = parseProtocol(JSON.stringify({ ...protocol, space: "subject", image: { name: "s", orientation: "RAS", channel: 0 },
+      landmarks: protocol.landmarks.map((l) => ({ ...l, position0: [0, 0, 0] })) }));
+    const r = markupsToPlacements(pts, subj, (ras) => ras);
+    expect(Object.keys(r.placements)).toEqual(["AFID01", "AFID06", "AFID23"]);
   });
 });

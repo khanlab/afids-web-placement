@@ -15,6 +15,8 @@ import type { Box, ImageInfo, Volume } from "../readers/types";
 import { apply, applyVec, inv, mul, sample, type Grid, type M4, type RegResult } from "../registration/affine";
 import { loadNifti } from "../registration/nifti";
 import { VIEWS, VIEW_LABELS } from "../views";
+import { TEMPLATES, guessTemplate, type TemplateDef } from "../templates";
+export { TEMPLATES, DEFAULT_TEMPLATE } from "../templates";
 import {
   boxVoxels, levelFactor, normalize, orthoPlane, pixelToPhys, rasAxis, sampleInto, shapeXYZ, sub, scale, dot, voxel0, windowOf,
   type Block, type Sampling, type V3,
@@ -28,7 +30,7 @@ export interface AlignContext {
   channel: number;
   imageName: string;
   orientation: string;
-  template: { name: string; anat: string; mask: string };
+  template: TemplateDef;
   call<T>(body: any): Promise<T>;
   saved?: Alignment | null;
 }
@@ -235,13 +237,14 @@ async function start(ctx: AlignContext, done: (a: Alignment) => void) {
       ["↺ 5°", () => nudge(rot(k, 5), `rotate ${AX[k]} +5`)],
       ["↻ 5°", () => nudge(rot(k, -5), `rotate ${AX[k]} -5`)],
     ]);
-  const step = (e?: MouseEvent) => ((e as MouseEvent | undefined)?.shiftKey ? 0.5 : 0.1);
+  const [fine, coarse] = ctx.template.scales.nudgeMm;
+  const step = (e?: MouseEvent) => ((e as MouseEvent | undefined)?.shiftKey ? coarse : fine);
   const move = (k: number, sign: number) => (e?: MouseEvent) => {
     const d = [0, 0, 0];
     d[k] = sign * step(e);
-    nudge([1, 0, 0, d[0], 0, 1, 0, d[1], 0, 0, 1, d[2], 0, 0, 0, 1], `move ${"RAS"[k]} ${(sign * step(e) * 1000).toFixed(0)} um`);
+    nudge([1, 0, 0, d[0], 0, 1, 0, d[1], 0, 0, 1, d[2], 0, 0, 0, 1], `move ${"RAS"[k]} ${(sign * step(e)).toFixed(2)} mm`);
   };
-  row("Move (shift: 0.5 mm)", [
+  row(`Move ${fine} mm (shift: ${coarse} mm)`, [
     ["L", move(0, -1)], ["R", move(0, 1)], ["P", move(1, -1)], ["A", move(1, 1)], ["I", move(2, -1)], ["S", move(2, 1)],
   ]);
   row("Size", [
@@ -253,7 +256,7 @@ async function start(ctx: AlignContext, done: (a: Alignment) => void) {
     status(init ? "Refining from the current alignment…" : "Aligning the template automatically…");
     const t0 = performance.now();
     try {
-      const r = await ctx.call<RegResult & { log: string[] }>({ type: "register", grid, template: { anat: ctx.template.anat, mask: ctx.template.mask }, init });
+      const r = await ctx.call<RegResult & { log: string[] }>({ type: "register", grid, template: { anat: ctx.template.anat, mask: ctx.template.mask, headMask: ctx.template.headMask, resMm: ctx.template.scales.regMm, linearMask: ctx.template.linearMask }, init });
       T = r.T;
       overlap = r.overlap;
       method = init ? `${method} + refined` : "auto";
@@ -305,16 +308,10 @@ const add3 = (a: V3, b: V3): V3 => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
 // ---- the step -------------------------------------------------------------------------
 
 
-export const TEMPLATES: Record<string, { anat: string; mask: string }> = {
-  ABAv3: {
-    anat: new URL("templates/ABAv3/tpl-ABAv3_res-100um_anat.nii.gz", location.href).href,
-    mask: new URL("templates/ABAv3/tpl-ABAv3_res-100um_desc-brain_mask.nii.gz", location.href).href,
-  },
-};
-export const DEFAULT_TEMPLATE = "ABAv3";
-
-/** what the step was built for: image and orientation */
+/** what the step was built for: image, template and orientation */
 let builtFor = "";
+/** template chosen by hand in step 2 for this image */
+let chosen = "";
 
 /** Alignments saved for this image in earlier sessions (same orientation only). */
 export function restoreAlignments() {
@@ -338,16 +335,26 @@ on("orientation", () => {
 });
 on("step", () => {
   if (app.step !== "align" || !app.info) return;
-  const want = `${app.name}:${app.orientation}`;
+  const sel = $<HTMLSelectElement>("align-template");
+  if (!sel.options.length) {
+    sel.replaceChildren(...Object.values(TEMPLATES).map((t) => new Option(t.label, t.name)));
+    sel.onchange = () => {
+      chosen = sel.value;
+      emit("step");
+    };
+  }
+  if (builtFor.split(":")[0] !== app.name) chosen = "";
+  const t = chosen || guessTemplate(app.info, app.name, app.protocolTemplate);
+  sel.value = t;
+  const want = `${app.name}:${t}:${app.orientation}`;
   $("align-warning").textContent = app.orientationConfirmed ? "" :
     "The orientation is not confirmed yet (step 1). A mirrored orientation aligns almost as well, so confirm it first.";
   if (builtFor === want) return;
   builtFor = want;
-  const t = DEFAULT_TEMPLATE;
   const saved = app.alignments[t] ?? null;
   void runAlignment({
     info: app.info, channel: saved?.channel ?? anatomyChannel(), imageName: app.name, orientation: app.orientation,
-    template: { name: t, ...TEMPLATES[t] }, call: call as AlignContext["call"], saved,
+    template: TEMPLATES[t], call: call as AlignContext["call"], saved,
   }, (al) => {
     app.alignments[al.template] = al;
     const rec = getRecord(app.name, app.info!.levels[0].shape);

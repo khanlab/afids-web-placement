@@ -26,6 +26,11 @@ const PREFIX = /^(Template_SPIM_|Template_|SPIM_|MRI_)/;
 const SUFFIX = /-\d+$/;
 export const normName = (s: string) => s.trim().replace(PREFIX, "").replace(SUFFIX, "");
 
+/** AFIDs files label their points 1..32 and name them in the description: id AFID01..AFID32. */
+export const afidsId = (label: string) => (/^\d+$/.test(label.trim()) ? `AFID${label.trim().padStart(2, "0")}` : null);
+export const AFIDS_PROTOCOL_URL = "https://afids.github.io/afids-protocol/afids_protocol/human_protocol/";
+const sideOf = (desc: string) => (/^(R|right)\b/i.test(desc.trim()) ? "R" : /^(L|left)\b/i.test(desc.trim()) ? "L" : "");
+
 export const isMarkupsName = (name: string) => /\.(mrk\.json|fcsv)$/i.test(name);
 
 /** Is this JSON text a Slicer markups file (rather than a protocol)? */
@@ -111,14 +116,30 @@ export function markupsToProtocol(
   const seen = new Set<string>();
   const landmarks: Landmark[] = [];
   points.forEach((p, i) => {
-    const n = names[i] || `P${i + 1}`;
+    const afid = afidsId(p.label);
+    const n = afid ?? (names[i] || `P${i + 1}`);
     if (!p.ras) {
       skipped.push(`${n} (not defined)`);
       return;
     }
     if (seen.has(n)) throw new Error(`duplicate landmark name ${n}`);
-    if (p.label.trim() && p.label.trim() !== n) renamed.push(`${p.label.trim()} -> ${n}`);
+    if (p.label.trim() && p.label.trim() !== n && !afid) renamed.push(`${p.label.trim()} -> ${n}`);
     seen.add(n);
+    if (afid) {
+      const num = Number(p.label.trim());
+      landmarks.push({
+        id: afid,
+        name: p.description.trim(),
+        group: "afids",
+        hemi: sideOf(p.description) || "mid",
+        definition: `AFIDs fiducial ${num}: ${p.description.trim()}. Definition in the AFIDs human protocol: ${AFIDS_PROTOCOL_URL}`,
+        template_mm: p.ras.map((v) => Math.round(v * 1e4) / 1e4) as V3,
+        position0: [0, 0, 0],
+        view: { kind: "ortho" },
+        clicks: ["point"],
+      });
+      return;
+    }
     landmarks.push({
       id: n,
       name: n.replace(/_/g, " "),
@@ -135,12 +156,17 @@ export function markupsToProtocol(
     protocol: {
       protocol: opt.id,
       version: 2,
-      revision: 1,
+      // not saved yet: the first saved revision is 1
+      revision: 0,
       space: "template",
       template: opt.template,
       template_image: opt.templateImage,
       image: { name: "", orientation: "", channel: 0 },
       source: { kind: "3D Slicer markups", files: [...new Set(points.map((p) => p.file))] },
+      // AFIDs: AC and PC, with the infracollicular sulcus and the genu of the corpus callosum for the midline
+      ...(["AFID01", "AFID02", "AFID03", "AFID19"].every((id) => landmarks.some((l) => l.id === id))
+        ? { acpc: { ac: "AFID01", pc: "AFID02", midline: ["AFID03", "AFID19"] } }
+        : {}),
       landmarks,
     } as Protocol,
     skipped,
@@ -190,7 +216,7 @@ export function markupsToPlacements(
   const now = new Date().toISOString();
   points.forEach((p, i) => {
     // the label as it is first (an id may end in -<n>), then normalised
-    const raw = p.label.trim();
+    const raw = afidsId(p.label) ?? p.label.trim();
     const n = exact.has(raw) ? raw : names[i];
     let l = exact.get(raw) ?? byName.get(n.toLowerCase());
     let click = l?.clicks[0];

@@ -21,7 +21,9 @@ import { parseHeader } from "../readers/nifti";
 import { idx0ToWorld, tplVecToPhys, type Alignment } from "./frames";
 import { describeView, finalize, makeDraft, physVecToTpl, protocolFileName, roundMm, sha256Hex, type Draft, type DraftLandmark } from "./edit";
 import { isMarkupsName, looksLikeMarkups, markupsToPlacements, markupsToProtocol, parseMarkups, refFactor, refWorldToIdx0 } from "./slicer";
-import { DEFAULT_TEMPLATE } from "./alignment";
+import { guessTemplate, scalesFor, MOUSE, type Scales } from "../templates";
+import { VIEW_AXES } from "../views";
+import { acpcFrame, fitSimilarity, toAcpc, type AcpcFrame } from "./acpc";
 import {
   derivativePrefix, emptyPlacement, fcsvText, instantiate, isDone, markupsJson, parseProtocol, sessionTsv, sidecar, storageKey, worldPoints,
   type Landmark, type Placement, type Protocol, type Session, type Status, type ViewDef,
@@ -33,6 +35,18 @@ const BLOCK_BUDGET = 64e6;
 const OBLIQUE_BUDGET = 110e6;
 /** starting field of view per group (um), before the rater changes it */
 const DEFAULT_FOV: Record<string, number> = { point3d: 1600, barrel: 1200, hippo: 1200, border: 1600, probe: 1600 };
+/** length scales of the protocol's species (µm defaults below are for mouse, times sc.factor) */
+let sc: Scales = MOUSE;
+const L = (um: number) => um * sc.factor;
+/** starting field of a landmark: the group's mouse default, scaled, rounded to a field choice */
+function defaultFov(l: { group: string; view: { kind: string } }): number {
+  const want = L(DEFAULT_FOV[l.group] ?? (l.view.kind === "ortho" ? 1600 : 1200));
+  return sc.fovUm.reduce((a, b) => (Math.abs(Math.log(b / want)) < Math.abs(Math.log(a / want)) ? b : a));
+}
+function setFovChoices() {
+  const fmt = (um: number) => (um >= 10000 ? `${um / 1000} mm` : `${(um / 1000).toFixed(1)} mm`);
+  $<HTMLSelectElement>("fov").replaceChildren(...sc.fovUm.map((v) => new Option(fmt(v), String(v))));
+}
 
 // ---- state ----------------------------------------------------------------------
 
@@ -98,6 +112,14 @@ $("protocol-input").addEventListener("change", (e) => {
 
 export const loadProtocolFile = (f: File) => loadProtocolFiles([f]);
 
+/** the bundled AFIDs protocol (public/protocols/) */
+const AFIDS_PROTOCOL = "protocols/tpl-MNI152NLin2009cAsym_desc-afids_landmarks.json";
+$("protocol-afids").addEventListener("click", async () => {
+  const r = await fetch(new URL(AFIDS_PROTOCOL, location.href));
+  if (!r.ok) return alert(`Could not load ${AFIDS_PROTOCOL}: ${r.status}`);
+  await loadProtocolFiles([new File([await r.blob()], AFIDS_PROTOCOL.split("/").pop()!)]);
+});
+
 /**
  * Loads a landmark protocol, or makes one from 3D Slicer markups placed on the
  * template (one or many .mrk.json / .fcsv files): unlocks step 3 and goes there.
@@ -109,7 +131,10 @@ export async function loadProtocolFiles(fs: File[]) {
     if (fs.length > 1 || isMarkupsName(fs[0].name) || looksLikeMarkups(texts[0])) {
       const pts = fs.flatMap((f, i) => parseMarkups(texts[i], f.name));
       const id = fs.length === 1 ? fs[0].name.replace(/\.(mrk\.json|json|fcsv)$/i, "").replace(/[^A-Za-z0-9-]/g, "") || "slicer" : "slicer";
-      const { protocol, skipped, renamed } = markupsToProtocol(pts, { id, template: DEFAULT_TEMPLATE });
+      // AFIDs files number their points (label 1..32, name in the description): the human template
+      const afids = pts.length > 0 && pts.every((p) => /^\d+$/.test(p.label.trim()) && p.description.trim());
+      const template = afids ? "MNI152NLin2009cAsym" : guessTemplate(app.info, app.name);
+      const { protocol, skipped, renamed } = markupsToProtocol(pts, { id: afids && id === "slicer" ? "afids" : id, template });
       if (!protocol.landmarks.length) throw new Error("no defined points in the markups");
       loadedText = JSON.stringify(protocol);
       loaded = parseProtocol(loadedText);
@@ -127,6 +152,7 @@ export async function loadProtocolFiles(fs: File[]) {
     return;
   }
   if (running) stopAnnotation();
+  app.protocolTemplate = loaded.space === "template" ? loaded.template : undefined;
   $("protocol-label").textContent = `${loadedName} (${loaded.landmarks.length} landmarks${loaded.revision ? `, revision ${loaded.revision}` : ""}${extra})`;
   (document.querySelector('#stepbar [data-step="annotate"]') as HTMLElement).hidden = false;
   if (app.info) setStep("annotate");
@@ -196,7 +222,7 @@ on("alignment", () => {
   alignment = al;
   proto = placeTemplate(loaded, al, proto!.image.channel);
   session!.alignment = al;
-  save();
+  save(); // also redoes the AC-PC starts on the new alignment
   openLandmark(current);
 });
 
@@ -216,6 +242,9 @@ function stopAnnotation() {
 function start() {
   if (!loaded || !app.info) return;
   info = app.info;
+  sc = scalesFor(loaded.space === "template" ? loaded.template : undefined, info);
+  setFovChoices();
+  $("lm-ref-caption").textContent = `template (${sc.thumbUm / 1000} mm; coronal, sagittal, axial as the views)`;
   sourceName = app.name;
   const rater = $<HTMLInputElement>("rater").value.trim();
   const ses = $<HTMLInputElement>("session").value.trim() || "1";
@@ -271,8 +300,12 @@ function start() {
     (warnings.length ? ` Warning: ${warnings.join("; ")}.` : "") +
     (saved ? " Resumed from this browser." : "");
   refreshGroups();
+  updateAcpc();
+  acpcEntered = !!acpc;
+  // AC-PC protocols: the AC-PC landmarks first
+  const missing = acpcMissing();
   const firstTodo = proto.landmarks.findIndex((l) => !isDone(l, session!.placements[l.id]));
-  openLandmark(firstTodo >= 0 ? firstTodo : 0);
+  openLandmark(missing.length ? proto.landmarks.findIndex((l) => l.id === missing[0]) : firstTodo >= 0 ? firstTodo : 0);
   if (!ticking) {
     setInterval(tick, 1000);
     ticking = true;
@@ -319,6 +352,7 @@ function save() {
     return;
   }
   localStorage.setItem(storageKey(proto, session.rater, session.session), JSON.stringify(session));
+  updateAcpc();
   renderList();
 }
 
@@ -344,14 +378,20 @@ const orientationNow = () => (isValid(proto!.image.orientation) ? proto!.image.o
 $("export-tsv").addEventListener("click", () => {
   if (!proto || !session || !info) return;
   download(`${prefix()}_landmarks.tsv`, sessionTsv(proto, session, voxel0(info)), "text/tab-separated-values");
-  setTimeout(() => download(`${prefix()}_landmarks.json`, sidecar(proto!, session!, voxel0(info!), orientationNow()), "application/json"), 300);
+  setTimeout(() => download(`${prefix()}_landmarks.json`, sidecar(proto!, session!, voxel0(info!), orientationNow(), info!.affine,
+    acpcExport(info!.affine ? (info!.affine as M4) : pageWorld())?.frame), "application/json"), 300);
 });
 $("export-slicer").addEventListener("click", () => {
   if (!proto || !session || !info) return;
-  const M = idx0ToWorld(orientationNow(), voxel0(info));
+  // NIfTI: the header's world frame (scanner RAS), so the points line up with the image in
+  // Slicer and other tools; otherwise the page's frame (orientation-signed index x voxel size)
+  const M = info.affine ? (info.affine as M4) : idx0ToWorld(orientationNow(), voxel0(info));
   const pts = worldPoints(proto, session, (p0) => apply(M, p0));
   download(`${prefix()}_landmarks.fcsv`, fcsvText(pts), "text/plain");
   setTimeout(() => download(`${prefix()}_landmarks.mrk.json`, markupsJson(pts), "application/json"), 300);
+  // AC-PC protocols: the same points in AC-PC space
+  const ac = acpcExport(M);
+  if (ac) setTimeout(() => download(`${prefix().replace(/_desc-/, "_space-ACPC_desc-")}_landmarks.fcsv`, ac.fcsv, "text/plain"), 600);
 });
 $("export-json").addEventListener("click", () => {
   if (!proto || !session || !info) return;
@@ -420,7 +460,7 @@ function openLandmark(i: number) {
   const last = p.clicks.find((c) => c.position0)?.position0;
   const cursor = last ? l0ToPhys(info, last) : start;
   const def = l.view;
-  const fov = p.fov_um ?? DEFAULT_FOV[l.group] ?? (l.view.kind === "ortho" ? 1600 : 1200);
+  const fov = p.fov_um ?? defaultFov(l);
   vs = {
     cursor,
     center: def.kind === "plane" ? start : cursor,
@@ -438,7 +478,7 @@ function openLandmark(i: number) {
   $("lm-ref-fig").hidden = !l.reference_png;
   if (l.reference_png) img.src = l.reference_png;
   $<HTMLSelectElement>("fov").value = String(fov);
-  $<HTMLInputElement>("slab").value = String(def.slab_um ?? (def.kind === "ortho" ? 0 : 8));
+  $<HTMLInputElement>("slab").value = String(def.slab_um ?? (def.kind === "ortho" ? 0 : L(8)));
   $<HTMLInputElement>("smooth").value = String(def.smooth_um ?? 0);
   const depth = $<HTMLInputElement>("depth");
   $("depth-label").hidden = def.kind === "ortho";
@@ -449,7 +489,7 @@ function openLandmark(i: number) {
   $("tilt-value").textContent = `${vs.tiltU}°, ${vs.tiltV}°`;
   $("depth-value").textContent = `${vs.depth} µm`;
   if (def.kind !== "ortho") {
-    const [a, b] = def.depth_range_um ?? (def.kind === "plane" ? [-400, 400] : [-300, 300]);
+    const [a, b] = def.depth_range_um ?? (def.kind === "plane" ? [-L(400), L(400)] : [-L(300), L(300)]);
     depth.min = String(a);
     depth.max = String(b);
     depth.value = String(vs.depth);
@@ -601,6 +641,7 @@ function setClick(pos0: V3 | null) {
   save();
   renderClicks();
   draw();
+  if (proto!.acpc) afterAcpcPlacement(l.id);
 }
 
 function flag(status: Status) {
@@ -646,7 +687,7 @@ function resetView() {
   const start = l0ToPhys(info, l.position0);
   vs.cursor = start;
   vs.center = start;
-  vs.fov = DEFAULT_FOV[l.group] ?? (l.view.kind === "ortho" ? 1600 : 1200);
+  vs.fov = defaultFov(l);
   vs.depth = l.view.depth_um ?? 0;
   vs.tiltU = 0;
   vs.tiltV = 0;
@@ -656,7 +697,7 @@ function resetView() {
   $<HTMLInputElement>("tilt-u").value = "0";
   $<HTMLInputElement>("tilt-v").value = "0";
   $("tilt-value").textContent = "0°, 0°";
-  $<HTMLInputElement>("slab").value = String(l.view.slab_um ?? (l.view.kind === "ortho" ? 0 : 8));
+  $<HTMLInputElement>("slab").value = String(l.view.slab_um ?? (l.view.kind === "ortho" ? 0 : L(8)));
   $<HTMLInputElement>("smooth").value = String(l.view.smooth_um ?? 0);
   void refresh();
 }
@@ -779,7 +820,7 @@ function buildViews() {
     for (const name of VIEWS) {
       const e = viewElement(name, px);
       add({ name, canvas: e.canvas, px, plane: () => {
-        const pl = orthoPlane(o, name, vs!.center);
+        const pl = orthoNow(o, name, vs!.center);
         // through the cursor, centred on the field centre
         return { ...pl, center: add3(vs!.center, scale(pl.n, dot(sub(vs!.cursor, vs!.center), pl.n))) };
       } }, e.edges, e.root);
@@ -821,7 +862,7 @@ function hookCanvas(spec: ViewSpec) {
       const { n } = axes();
       const c0 = projectOnPlane(vs.center, l0ToPhys(info!, lm().position0), n);
       const d = dot(sub(q, c0), n);
-      const [a, b] = def.depth_range_um ?? [-300, 300];
+      const [a, b] = def.depth_range_um ?? [-L(300), L(300)];
       vs.depth = Math.round(Math.min(b, Math.max(a, d)));
       $<HTMLInputElement>("depth").value = String(vs.depth);
       $("depth-value").textContent = `${vs.depth} µm`;
@@ -846,7 +887,7 @@ function hookCanvas(spec: ViewSpec) {
     const fast = e.shiftKey ? 5 : 1;
     if (def.kind === "oblique") {
       const d = Number($<HTMLInputElement>("depth").value) + dir * 4 * fast;
-      const [a, b] = def.depth_range_um ?? [-300, 300];
+      const [a, b] = def.depth_range_um ?? [-L(300), L(300)];
       vs.depth = Math.min(b, Math.max(a, d));
       $<HTMLInputElement>("depth").value = String(vs.depth);
       $("depth-value").textContent = `${vs.depth} µm`;
@@ -901,7 +942,7 @@ function planRead(): PlanItem[] | null {
   const z0 = levelVoxel(info!, 0)[2];
   if (def.kind === "ortho") {
     // the whole field cube around the centre, so moving the cursor needs no read
-    const cube = (f: number) => VIEWS.map((n) => ({ plane: orthoPlane(o, n, vs!.center), widthUm: vs!.fov * f, px: ss[0].px, slabUm: vs!.fov * f }));
+    const cube = (f: number) => VIEWS.map((n) => ({ plane: orthoNow(o, n, vs!.center), widthUm: vs!.fov * f, px: ss[0].px, slabUm: vs!.fov * f }));
     const read = chooseBlock(info!, cube(1.1), BLOCK_BUDGET);
     if (!read) return null;
     const b = samplingsBounds(cube(1.0));
@@ -911,8 +952,8 @@ function planRead(): PlanItem[] | null {
   // flat and locked planes: tiles, each a small box around its part of the plane
   // flat views: a thick margin so depth steps rarely need a new read (chunks are
   // decoded whole anyway); fewer, larger tiles keep the number of reads down
-  const extra = def.kind === "oblique" ? 160 : 4 * z0;
-  const n = Math.max(1, Math.ceil(vs!.fov / (def.kind === "oblique" ? 600 : 400)));
+  const extra = def.kind === "oblique" ? L(160) : 4 * z0;
+  const n = Math.max(1, Math.ceil(vs!.fov / L(def.kind === "oblique" ? 600 : 400)));
   const parts = ss.flatMap((s, view) => tiles(s, n).map((t) => ({ ...t, view })));
   const pxUm = vs!.fov / ss[0].px;
   let need = 0;
@@ -1008,7 +1049,8 @@ function draw() {
     for (const t of tilesRead) sampleInto(info!, t.block, s, img);
     lastImage.set(v.canvas, img);
     if (smoothUm > 0) img = blurNaN(img, s.px, s.px, smoothUm / (s.widthUm / s.px));
-    const [lo, hi] = windowOf(img, 0.5, hiPct);
+    // MRI fills the field with tissue: a higher low end keeps grey and white matter apart
+    const [lo, hi] = windowOf(img, sc.factor > 1 ? 5 : 0.5, hiPct);
     const ctx = v.canvas.getContext("2d")!;
     const rgba = new Uint8ClampedArray(s.px * s.px * 4);
     const k = 255 / (hi - lo);
@@ -1093,14 +1135,140 @@ function overlay(ctx: CanvasRenderingContext2D, v: ViewSpec, s: Sampling) {
     ctx.setLineDash([]);
   }
   // scale bar
-  const bar = s.widthUm > 2500 ? 500 : s.widthUm > 1000 ? 200 : 100;
+  // a 1, 2 or 5 x 10^n bar of about a sixth of the field
+  const raw = s.widthUm / 6;
+  const p10 = 10 ** Math.floor(Math.log10(raw));
+  const bar = [5, 2, 1].map((m) => m * p10).find((b) => b <= raw) ?? p10;
   const w = (bar * s.px) / s.widthUm;
   ctx.fillStyle = "#fff";
   ctx.fillRect(10, s.px - 14, w, 3);
   ctx.font = "11px system-ui";
-  ctx.fillText(`${bar} µm`, 10, s.px - 18);
+  ctx.fillText(bar >= 1000 ? `${bar / 1000} mm` : `${bar} µm`, 10, s.px - 18);
 }
 
+
+// ---- AC-PC space (AFIDs) ----------------------------------------------------------------------
+
+/** AC-PC frame in the page's world (RAS mm, origin at voxel 0), once its landmarks are placed */
+let acpc: AcpcFrame | null = null;
+/** the rater has been taken into AC-PC space (once per session) */
+let acpcEntered = false;
+
+const pageWorld = () => idx0ToWorld(orientationNow(), voxel0(info!));
+const placedAt = (id: string): V3 | null => {
+  const p = session?.placements[id];
+  const c = p?.status === "placed" ? p.clicks.find((k) => k.position0) : undefined;
+  return c?.position0 ?? null;
+};
+const acpcIds = () => (proto?.acpc ? [proto.acpc.ac, proto.acpc.pc, ...proto.acpc.midline] : []);
+const acpcMissing = () => acpcIds().filter((id) => !placedAt(id));
+const nameOf = (id: string) => proto!.landmarks.find((l) => l.id === id)?.name ?? id;
+
+/** The AC-PC frame from placed points mapped by M (level-0 index -> some world). */
+function frameIn(M: M4): AcpcFrame | null {
+  if (!proto?.acpc || acpcMissing().length) return null;
+  const w = (id: string) => apply(M, placedAt(id)!);
+  return acpcFrame(w(proto.acpc.ac), w(proto.acpc.pc), proto.acpc.midline.map(w));
+}
+
+/** Unit direction in the page world -> the image's physical frame (µm axes). */
+function worldDirToPhys(d: V3): V3 {
+  const o = orientationNow();
+  return [0, 1, 2].map((a) => [0, 1, 2].reduce((s, k) => s + rasAxis(o, k)[a] * d[k], 0)) as V3;
+}
+
+const acpcViews = () => !!acpc && $<HTMLInputElement>("acpc-views").checked;
+
+/** An anatomical view: along the AC-PC axes once they are set, else the image's RAS axes. */
+function orthoNow(o: string, name: ViewName, center: V3): Plane {
+  if (!acpcViews()) return orthoPlane(o, name, center);
+  const [h, v, t] = VIEW_AXES[name];
+  const ax = (k: number) => worldDirToPhys(acpc!.axes[k]);
+  return { center, u: ax(h), v: ax(v), n: ax(t) };
+}
+
+/** Recompute the frame and the panel; on a template protocol, better starts for the rest. */
+function updateAcpc() {
+  const has = !!proto?.acpc && !editing;
+  $("acpc-info").hidden = !has;
+  $("acpc-views-label").hidden = !has;
+  if (!has) {
+    acpc = null;
+    return;
+  }
+  acpc = frameIn(pageWorld());
+  const missing = acpcMissing();
+  const ids = acpcIds();
+  $<HTMLInputElement>("acpc-views").disabled = !acpc;
+  $("acpc-info").textContent = acpc
+    ? `AC-PC set (AC-PC ${acpc.acpcMm.toFixed(1)} mm). The views follow the AC-PC axes; starting positions follow your placements.`
+    : `AC-PC first: place ${ids.map(nameOf).join(", ")} (${ids.length - missing.length} of ${ids.length} done). ` +
+      "The views then turn to AC-PC space for the other landmarks.";
+  if (acpc) refineStarts();
+}
+
+/**
+ * Starting positions of the landmarks not placed yet: the template alignment,
+ * corrected by the similarity transform that best fits it to every placement so
+ * far (on six OpenNeuro T1w, the AC-PC landmarks alone bring the median start
+ * error from about 3 mm to about 2.5 mm).
+ */
+function refineStarts() {
+  if (!loaded || loaded.space !== "template" || !alignment || !info) return;
+  const W = pageWorld();
+  const Winv = inv(W);
+  const from: V3[] = [];
+  const to: V3[] = [];
+  loaded.landmarks.forEach((l) => {
+    const at = placedAt(l.id);
+    if (!at || !l.template_mm) return;
+    from.push(apply(alignment!.tpl2world, l.template_mm));
+    to.push(apply(W, at));
+  });
+  if (from.length < 3) return;
+  const fit = fitSimilarity(from, to);
+  proto!.landmarks.forEach((l, i) => {
+    if (placedAt(l.id)) return;
+    const t = loaded!.landmarks[i]?.template_mm;
+    if (t) l.position0 = apply(Winv, fit(apply(alignment!.tpl2world, t)));
+  });
+}
+
+/** After a placement: on to the next AC-PC landmark, or into AC-PC space once all are placed. */
+function afterAcpcPlacement(id: string) {
+  if (!acpcIds().includes(id)) return;
+  const missing = acpcMissing();
+  if (missing.length) {
+    openLandmark(proto!.landmarks.findIndex((l) => l.id === missing[0]));
+    return;
+  }
+  if (!acpcEntered && acpc) {
+    acpcEntered = true;
+    // the views turn: open the first landmark still to do
+    const next = proto!.landmarks.findIndex((l) => !isDone(l, session!.placements[l.id]));
+    openLandmark(next >= 0 ? next : current);
+    $("lm-status").textContent = "AC-PC set: the views are now in AC-PC space.";
+  } else if (acpc) void refresh();
+}
+$("acpc-views").addEventListener("change", () => void refresh());
+
+/** AC-PC coordinates (mm from the MCP) of the placements, in the Slicer export's world, as .fcsv. */
+function acpcExport(M: M4): { fcsv: string; frame: Record<string, unknown> } | null {
+  const f = frameIn(M);
+  if (!f) return null;
+  const pts = worldPoints(proto!, session!, (p0) => toAcpc(f, apply(M, p0)) as [number, number, number]);
+  return {
+    fcsv: fcsvText(pts),
+    frame: {
+      Landmarks: proto!.acpc,
+      Origin: "mid-commissural point (MCP), midway between AC and PC",
+      Axes: "R normal to the midline plane (fitted to AC, PC and the midline landmarks), A along PC to AC, S = R x A",
+      MCP_mm: f.mcp.map((v) => +v.toFixed(4)),
+      AxesRAS: f.axes.map((a) => a.map((v) => +v.toFixed(6))),
+      ACPC_mm: +f.acpcMm.toFixed(4),
+    },
+  };
+}
 
 // ---- editing a template protocol -----------------------------------------------------------
 
@@ -1243,7 +1411,7 @@ $("ed-lm-view").addEventListener("change", () => {
     l.view = {
       kind, ...vec,
       ...(kind === "plane" ? { locked: true } : {}),
-      slab_um: old.slab_um ?? 8,
+      slab_um: old.slab_um ?? L(8),
       ...(old.smooth_um ? { smooth_um: old.smooth_um } : {}),
       ...(old.depth_range_um ? { depth_range_um: old.depth_range_um } : {}),
     };
@@ -1305,7 +1473,7 @@ async function templateWindow(): Promise<[number, number]> {
 }
 
 const THUMB_PX = 110;
-const THUMB_UM = 2000;
+const thumbUm = () => sc.thumbUm;
 
 /** Coronal, sagittal and axial 2 mm crops of the template around a landmark, as the protocols' reference_png. */
 async function thumbnail(i: number): Promise<string> {
@@ -1313,7 +1481,7 @@ async function thumbnail(i: number): Promise<string> {
   const o = orientationNow();
   const c = l0ToPhys(info!, l.position0);
   const [lo, hi] = await templateWindow();
-  const ss: Sampling[] = VIEWS.map((n) => ({ plane: orthoPlane(o, n, c), widthUm: THUMB_UM, px: THUMB_PX, slabUm: 0 }));
+  const ss: Sampling[] = VIEWS.map((n) => ({ plane: orthoPlane(o, n, c), widthUm: thumbUm(), px: THUMB_PX, slabUm: 0 }));
   const box = chooseBlock(info!, ss, 16e6);
   if (!box) throw new Error("landmark outside the image");
   const vol = await call<Volume>({ type: "box", box, channel: proto!.image.channel });
@@ -1454,6 +1622,7 @@ $("import-slicer").addEventListener("change", async (e) => {
     const replace = ids.filter((id) => (session!.placements[id]?.status ?? "todo") !== "todo");
     if (replace.length && !confirm(`Replace the placements of ${replace.length} landmarks with the imported ones?`)) return;
     Object.assign(session.placements, r.placements);
+    acpcEntered = true;
     save();
     openLandmark(current);
     $("session-info").textContent +=

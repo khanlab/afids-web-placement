@@ -1,6 +1,16 @@
-# SPIM QC (prototype)
+# AFIDs web placement (proof of concept)
 
-**Use it:** https://www.khanlab.ca/mind-spim-qc/ · [Guide for microscopists](docs/user-guide.md)
+**Use it:** https://www.khanlab.ca/afids-web-placement/ · [AFIDs guide](docs/afids.md)
+
+Places the 32 AFIDs on a T1w MRI in the browser: the image is aligned to
+MNI152NLin2009cAsym, then AC-PC is set, then the views follow AC-PC space. It
+exports `.fcsv` / `.mrk.json` in scanner coordinates, plus AC-PC coordinates. It is
+a copy of [mind-spim-qc](https://github.com/khanlab/mind-spim-qc), whose lightsheet
+QC and mouse landmark tools are still here; the rest of this README describes them.
+
+---
+
+## SPIM QC (from mind-spim-qc)
 
 Browser tool for microscope operators: drop a lightsheet image, check it, set its
 orientation, and save a QC JSON. Files are read locally (h5wasm in a Web Worker,
