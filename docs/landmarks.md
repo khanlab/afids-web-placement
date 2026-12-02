@@ -106,3 +106,7 @@ Commit saved revisions to the protocols repository (spimquant-fiducials,
   NIfTI and `f = round(n0 / n)` per axis, the inverse of SPIMquant's
   `level0_to_world`. Points match landmarks by id (or alias), or `<id>_<click>` for
   multi-click landmarks.
+
+Imported coordinates and Slicer exports retain JavaScript number precision; coordinate
+transforms can still introduce small floating-point differences. Previously rounded
+placements must be reimported from the original markups to recover their precision.

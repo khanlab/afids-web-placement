@@ -57,6 +57,6 @@ describe("export", () => {
   });
   it("writes Slicer fcsv rows", () => {
     const t = fcsvText([{ label: "Q01_pia", ras: [1, -2, 3.5] }]);
-    expect(t.split("\n")[3]).toBe("vtkMRMLMarkupsFiducialNode_1,1.00000,-2.00000,3.50000,0,0,0,1,1,1,1,Q01_pia,,");
+    expect(t.split("\n")[3]).toBe("vtkMRMLMarkupsFiducialNode_1,1,-2,3.5,0,0,0,1,1,1,1,Q01_pia,,");
   });
 });
