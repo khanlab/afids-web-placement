@@ -238,7 +238,7 @@ export function fcsvText(pts: WorldPoint[]): string {
   let t = "# Markups fiducial file version = 4.10\n# CoordinateSystem = 0\n" +
     "# columns = id,x,y,z,ow,ox,oy,oz,vis,sel,lock,label,desc,associatedNodeID\n";
   pts.forEach((p, i) => {
-    t += `vtkMRMLMarkupsFiducialNode_${i + 1},${p.ras.map((v) => v.toFixed(5)).join(",")},0,0,0,1,1,1,1,${p.label.replace(/,/g, ";")},,\n`;
+    t += `vtkMRMLMarkupsFiducialNode_${i + 1},${p.ras.join(",")},0,0,0,1,1,1,1,${p.label.replace(/,/g, ";")},,\n`;
   });
   return t;
 }

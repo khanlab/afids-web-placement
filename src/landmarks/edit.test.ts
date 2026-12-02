@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { apply, type M4 } from "../registration/affine";
+import { apply, inv, type M4 } from "../registration/affine";
 import { NiftiReader, halve, orientationOf, parseHeader } from "../readers/nifti";
 import { diffProtocols, finalize, makeDraft, physVecToTpl, protocolFileName } from "./edit";
 import { idx0ToWorld, tplVecToPhys, type Alignment } from "./frames";
-import { parseProtocol, type Protocol } from "./protocol";
+import { fcsvText, markupsJson, parseProtocol, worldPoints, type Protocol, type Session } from "./protocol";
 import { markupsToPlacements, markupsToProtocol, normName, parseMarkups, refFactor, refWorldToIdx0 } from "./slicer";
 
 /** A NIfTI-1 file: uint16 data x fastest, sform affine. */
@@ -151,6 +151,34 @@ describe("3D Slicer markups", () => {
     expect(protocol.landmarks.map((l) => [l.id, l.hemi, l.template_mm])).toEqual([["AC", "", [-1, 0, 0]], ["x", "", [0, -1, 0]]]);
     expect(parseProtocol(JSON.stringify(protocol)).space).toBe("template");
     expect(protocol.revision).toBe(0);
+  });
+  it("preserves imported template precision for both named and numbered landmarks", () => {
+    const pts = parseMarkups(mrk("LPS", [["AC", [1.123456789, -2.987654321, 3.000000001]], ["1", [4.123456789, 5.987654321, -6.000000001]]]), "template.mrk.json");
+    const { protocol } = markupsToProtocol(pts, { id: "p", template: "t" });
+    const saved = finalize(protocol, undefined, makeDraft(protocol), { id: "p", author: "a" }).protocol;
+    expect(saved.landmarks.map((l) => l.template_mm)).toEqual(pts.map((p) => p.ras));
+    const out = saved.landmarks.map((l) => ({ label: l.id, ras: l.template_mm! }));
+    for (const [text, name] of [[markupsJson(out), "out.mrk.json"], [fcsvText(out), "out.fcsv"]]) {
+      expect(parseMarkups(text, name).map((p) => p.ras)).toEqual(pts.map((p) => p.ras));
+    }
+  });
+  it("round trips imported placements through both Slicer formats without decimal truncation", () => {
+    const proto = parseProtocol(JSON.stringify({
+      protocol: "p", version: 1, image: { name: "s", orientation: "RAS", channel: 0 },
+      landmarks: [{ id: "AC", name: "", group: "", definition: "", position0: [0, 0, 0], view: { kind: "ortho" }, clicks: ["point"] }],
+    }));
+    const pos: [number, number, number] = [12.123456789123, -3.987654321987, 0.000000123456];
+    const pts = parseMarkups(mrk("RAS", [["AC", pos]]), "in.mrk.json");
+    const affine: M4 = [0.8, 0.1, 0, 10, 0, 1.2, 0.2, -4, 0, 0, 2.5, 1, 0, 0, 0, 1];
+    const { placements } = markupsToPlacements(pts, proto, (ras) => apply(inv(affine), ras));
+    expect(placements.AC.clicks[0].position0).toEqual(apply(inv(affine), pos));
+    const session: Session = { protocol: "p", image: "s", rater: "a", session: "1", started: "", placements };
+    const world = worldPoints(proto, session, (p) => apply(affine, p));
+    for (const [text, name] of [[markupsJson(world), "out.mrk.json"], [fcsvText(world), "out.fcsv"]]) {
+      const actual = parseMarkups(text, name)[0].ras!;
+      expect(actual).toEqual(world[0].ras);
+      actual.forEach((v, i) => expect(Math.abs(v - pos[i])).toBeLessThan(1e-14));
+    }
   });
   it("maps reference-image points to level-0 voxels (inverse of SPIMquant level0_to_world)", () => {
     // level-5 reference: 32x binned, 64 um voxels, RAS

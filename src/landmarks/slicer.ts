@@ -133,7 +133,7 @@ export function markupsToProtocol(
         group: "afids",
         hemi: sideOf(p.description) || "mid",
         definition: `AFIDs fiducial ${num}: ${p.description.trim()}. Definition in the AFIDs human protocol: ${AFIDS_PROTOCOL_URL}`,
-        template_mm: p.ras.map((v) => Math.round(v * 1e4) / 1e4) as V3,
+        template_mm: p.ras,
         position0: [0, 0, 0],
         view: { kind: "ortho" },
         clicks: ["point"],
@@ -146,7 +146,7 @@ export function markupsToProtocol(
       group: "point3d",
       hemi: hemiOf(n),
       definition: p.description || `${n.replace(/_/g, " ")} (imported from 3D Slicer; definition to be written). Match the template thumbnail.`,
-      template_mm: p.ras.map((v) => Math.round(v * 1e4) / 1e4) as V3,
+      template_mm: p.ras,
       position0: [0, 0, 0],
       view: { kind: "ortho" },
       clicks: ["point"],
@@ -231,7 +231,7 @@ export function markupsToPlacements(
     }
     const pl = (placements[l.id] ??= { status: "placed", clicks: [], note: "imported from 3D Slicer", seconds: 0, updated: now });
     pl.clicks = pl.clicks.filter((c) => c.label !== click);
-    pl.clicks.push({ label: click, position0: p.ras ? (toIdx0(p.ras).map((v) => Math.round(v * 100) / 100) as V3) : null });
+    pl.clicks.push({ label: click, position0: p.ras ? toIdx0(p.ras) : null });
     pl.clicks.sort((a, b) => l!.clicks.indexOf(a.label) - l!.clicks.indexOf(b.label));
     if (l.clicks.length === 1 && !p.ras) {
       pl.status = "absent";
